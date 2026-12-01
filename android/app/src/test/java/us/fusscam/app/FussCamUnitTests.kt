@@ -8,6 +8,7 @@ import us.fusscam.app.data.AnubisPowSolver
 import us.fusscam.app.data.LanRtspProfile
 import us.fusscam.app.data.NvrChannel
 import us.fusscam.app.data.WallStateLogic
+import us.fusscam.app.player.RtspTilePlayer
 import java.security.MessageDigest
 
 class FussCamUnitTests {
@@ -56,5 +57,14 @@ class FussCamUnitTests {
         assertEquals(2_000L, WallStateLogic.boundedBackoffMs(0))
         assertEquals(4_000L, WallStateLogic.boundedBackoffMs(1))
         assertEquals(20_000L, WallStateLogic.boundedBackoffMs(10))
+    }
+
+    @Test
+    fun rtspBufferDurationsSatisfyMedia3LoadControlContract() {
+        assertTrue(RtspTilePlayer.BUFFER_FOR_PLAYBACK_MS > 0)
+        assertTrue(RtspTilePlayer.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS >= RtspTilePlayer.BUFFER_FOR_PLAYBACK_MS)
+        assertTrue(RtspTilePlayer.MIN_BUFFER_MS >= RtspTilePlayer.BUFFER_FOR_PLAYBACK_MS)
+        assertTrue(RtspTilePlayer.MIN_BUFFER_MS >= RtspTilePlayer.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+        assertTrue(RtspTilePlayer.MAX_BUFFER_MS >= RtspTilePlayer.MIN_BUFFER_MS)
     }
 }

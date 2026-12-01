@@ -57,7 +57,12 @@ class RtspTilePlayer(
     val player: ExoPlayer = ExoPlayer.Builder(context.applicationContext)
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(400, 1800, 250, 500)
+                .setBufferDurationsMs(
+                    MIN_BUFFER_MS,
+                    MAX_BUFFER_MS,
+                    BUFFER_FOR_PLAYBACK_MS,
+                    BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                )
                 .build()
         )
         .build()
@@ -141,5 +146,12 @@ class RtspTilePlayer(
             player.stop()
             player.release()
         }
+    }
+
+    companion object {
+        const val MIN_BUFFER_MS = 600
+        const val MAX_BUFFER_MS = 2000
+        const val BUFFER_FOR_PLAYBACK_MS = 250
+        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 500
     }
 }

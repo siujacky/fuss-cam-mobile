@@ -534,7 +534,6 @@ private fun LocalRtspTile(
     val tileState by rtspPlayer.state.collectAsState()
 
     DisposableEffect(rtspPlayer) {
-        rtspPlayer.start(preferHd)
         onDispose { rtspPlayer.release() }
     }
     LaunchedEffect(preferHd, reconnectNonce) {
