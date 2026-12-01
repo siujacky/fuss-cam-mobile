@@ -5,6 +5,7 @@ struct FussCamApp: App {
     private let store = KeychainStore.shared
     private let api = FussCamAPI(store: KeychainStore.shared)
 
+    @AppStorage("fc_theme_mode") private var themeMode: String = "system"
     @State private var profile: UserProfile?
     @State private var cameras: [CameraItem] = []
     @State private var watchers: [LiveWatcher] = []
@@ -113,6 +114,7 @@ struct FussCamApp: App {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .preferredColorScheme(themeMode == "dark" ? .dark : (themeMode == "light" ? .light : nil))
             .onAppear {
                 if !store.token.isEmpty { refreshCloud() }
             }

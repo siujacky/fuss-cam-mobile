@@ -6,43 +6,47 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.FussCamApi
-import us.fusscam.app.data.LanRtspProfile
 import us.fusscam.app.data.LiveWatcher
 import us.fusscam.app.data.SessionStore
 import us.fusscam.app.data.UserProfile
 import us.fusscam.app.data.WallSource
 import us.fusscam.app.data.WallStateLogic
 import us.fusscam.app.ui.AccountScreen
+import us.fusscam.app.ui.AppleSegmentedBar
+import us.fusscam.app.ui.AppleTopBar
 import us.fusscam.app.ui.CamerasScreen
 import us.fusscam.app.ui.FussCamTheme
 import us.fusscam.app.ui.LanRtspScreen
+import us.fusscam.app.ui.LocalApplePalette
 import us.fusscam.app.ui.ShareScreen
 import us.fusscam.app.ui.SignInScreen
 import us.fusscam.app.ui.WallPlayerScreen
@@ -59,10 +63,23 @@ class MainActivity : ComponentActivity() {
         val api = FussCamApi(store)
 
         setContent {
-            FussCamTheme {
+            var themeMode by remember { mutableStateOf(store.themeMode) }
+            val sysDark = isSystemInDarkTheme()
+            val effectiveDark = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> sysDark
+            }
+            FussCamTheme(themeMode = themeMode) {
                 FussCamRootApp(
                     store = store,
                     api = api,
+                    isDark = effectiveDark,
+                    onToggleTheme = {
+                        val next = if (effectiveDark) "light" else "dark"
+                        themeMode = next
+                        store.themeMode = next
+                    },
                     pendingDeepLink = deepLinkState.value,
                     onClearDeepLink = { deepLinkState.value = null },
                 )
@@ -88,11 +105,14 @@ class MainActivity : ComponentActivity() {
 private fun FussCamRootApp(
     store: SessionStore,
     api: FussCamApi,
+    isDark: Boolean,
+    onToggleTheme: () -> Unit,
     pendingDeepLink: Pair<String, String>?,
     onClearDeepLink: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
+    val palette = LocalApplePalette.current
 
     var profile by remember { mutableStateOf<UserProfile?>(null) }
     var cameras by remember { mutableStateOf<List<CameraItem>>(emptyList()) }
@@ -136,8 +156,16 @@ private fun FussCamRootApp(
         if (store.token.isNotBlank()) refreshCloud()
     }
 
-    // Active Full-Screen / Multi-Camera Wall Player takes over the whole window cleanly
     val wallSources = activeWallSources
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? ComponentActivity)?.window ?: return@SideEffect
+        val ctrl = WindowCompat.getInsetsController(window, view)
+        val lightBars = !isDark && wallSources == null
+        ctrl.isAppearanceLightStatusBars = lightBars
+        ctrl.isAppearanceLightNavigationBars = lightBars
+    }
+
     if (wallSources != null) {
         WallPlayerScreen(
             api = api,
@@ -151,120 +179,137 @@ private fun FussCamRootApp(
         return
     }
 
+    val me = profile
+    val badgeText = when {
+        me == null && offlineLanMode -> "LAN RTSP"
+        me == null -> "Zero-PII"
+        me.isVip -> "VIP · ${(me.remainingSecToday + 59) / 60}m"
+        else -> "P2P"
+    }
+    val badgeColor = when {
+        me == null && offlineLanMode -> palette.accent
+        me != null && me.isVip -> palette.purple
+        else -> palette.green
+    }
+
     Scaffold(
+        containerColor = palette.canvas,
         snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            if (profile != null) {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = tab == 0,
-                        onClick = { tab = 0; refreshCloud() },
-                        icon = { Icon(Icons.Default.Videocam, contentDescription = null) },
-                        label = { Text("Cameras") },
-                    )
-                    NavigationBarItem(
-                        selected = tab == 1,
-                        onClick = { tab = 1 },
-                        icon = { Icon(Icons.Default.GridView, contentDescription = null) },
-                        label = { Text("LAN Wall") },
-                    )
-                    NavigationBarItem(
-                        selected = tab == 2,
-                        onClick = { tab = 2 },
-                        icon = { Icon(Icons.Default.Share, contentDescription = null) },
-                        label = { Text("Share") },
-                    )
-                    NavigationBarItem(
-                        selected = tab == 3,
-                        onClick = { tab = 3; refreshCloud() },
-                        icon = { Icon(Icons.Default.Person, contentDescription = null) },
-                        label = { Text("Account") },
-                    )
-                }
-            }
+        topBar = {
+            AppleTopBar(
+                badgeText = badgeText,
+                badgeColor = badgeColor,
+                isDark = isDark,
+                onToggleTheme = onToggleTheme,
+            )
         },
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(palette.canvas)
                 .padding(innerPadding)
+                .navigationBarsPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val me = profile
-            when {
-                me == null && offlineLanMode -> {
-                    BackHandler { offlineLanMode = false }
-                    LanRtspScreen(
-                        profiles = lanProfiles,
-                        onSaveProfiles = {
-                            lanProfiles = it
-                            store.saveLanProfiles(it)
-                        },
-                        onLaunchWall = { list ->
-                            activeWallSources = list.map { WallSource.LocalRtsp(it) }
-                        },
-                    )
-                }
-                me == null -> {
-                    SignInScreen(
-                        api = api,
-                        onSignedIn = { p ->
-                            profile = p
-                            offlineLanMode = false
-                            refreshCloud()
-                        },
-                        onOpenOfflineLanWall = { offlineLanMode = true },
-                    )
-                }
-                tab == 0 -> {
-                    CamerasScreen(
-                        api = api,
-                        cameras = cameras,
-                        watchers = watchers,
-                        loading = loadingCams,
-                        pendingDeepLinkCode = pendingDeepLink,
-                        onClearDeepLink = onClearDeepLink,
-                        onRefresh = { refreshCloud() },
-                        onWatchCamera = { cam ->
-                            activeWallSources = listOf(WallSource.CloudWebRtc(cam))
-                        },
-                        onWatchAllWall = {
-                            activeWallSources = cameras.filter { it.supportsWebRtc }.map { WallSource.CloudWebRtc(it) }
-                        },
-                        onMessage = ::toast,
-                    )
-                }
-                tab == 1 -> {
-                    LanRtspScreen(
-                        profiles = lanProfiles,
-                        onSaveProfiles = {
-                            lanProfiles = it
-                            store.saveLanProfiles(it)
-                        },
-                        onLaunchWall = { list ->
-                            activeWallSources = list.map { WallSource.LocalRtsp(it) }
-                        },
-                    )
-                }
-                tab == 2 -> {
-                    ShareScreen(
-                        api = api,
-                        ownedCameras = cameras.filter { it.role == "owner" },
-                        onMessage = ::toast,
-                    )
-                }
-                else -> {
-                    AccountScreen(
-                        profile = me,
-                        store = store,
-                        onSignOut = {
-                            store.clearSession()
-                            profile = null
-                            cameras = emptyList()
-                            watchers = emptyList()
-                            tab = 0
-                        },
-                        onMessage = ::toast,
-                    )
+            if (me != null) {
+                AppleSegmentedBar(
+                    items = listOf("Cameras", "LAN Wall", "Share", "Account"),
+                    selectedIndex = tab,
+                    onSelect = { idx ->
+                        tab = idx
+                        if (idx == 0 || idx == 3) refreshCloud()
+                    },
+                    modifier = Modifier
+                        .widthIn(max = 760.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+            ) {
+                when {
+                    me == null && offlineLanMode -> {
+                        BackHandler { offlineLanMode = false }
+                        LanRtspScreen(
+                            profiles = lanProfiles,
+                            onSaveProfiles = {
+                                lanProfiles = it
+                                store.saveLanProfiles(it)
+                            },
+                            onLaunchWall = { list ->
+                                activeWallSources = list.map { WallSource.LocalRtsp(it) }
+                            },
+                            onBackToSignIn = { offlineLanMode = false },
+                        )
+                    }
+                    me == null -> {
+                        SignInScreen(
+                            api = api,
+                            onSignedIn = { p ->
+                                profile = p
+                                offlineLanMode = false
+                                refreshCloud()
+                            },
+                            onOpenOfflineLanWall = { offlineLanMode = true },
+                        )
+                    }
+                    tab == 0 -> {
+                        CamerasScreen(
+                            api = api,
+                            cameras = cameras,
+                            watchers = watchers,
+                            loading = loadingCams,
+                            pendingDeepLinkCode = pendingDeepLink,
+                            onClearDeepLink = onClearDeepLink,
+                            onRefresh = { refreshCloud() },
+                            onWatchCamera = { cam ->
+                                activeWallSources = listOf(WallSource.CloudWebRtc(cam))
+                            },
+                            onWatchAllWall = {
+                                activeWallSources = cameras.filter { it.supportsWebRtc }.map { WallSource.CloudWebRtc(it) }
+                            },
+                            onMessage = ::toast,
+                        )
+                    }
+                    tab == 1 -> {
+                        LanRtspScreen(
+                            profiles = lanProfiles,
+                            onSaveProfiles = {
+                                lanProfiles = it
+                                store.saveLanProfiles(it)
+                            },
+                            onLaunchWall = { list ->
+                                activeWallSources = list.map { WallSource.LocalRtsp(it) }
+                            },
+                        )
+                    }
+                    tab == 2 -> {
+                        ShareScreen(
+                            api = api,
+                            ownedCameras = cameras.filter { it.role == "owner" },
+                            onMessage = ::toast,
+                        )
+                    }
+                    else -> {
+                        AccountScreen(
+                            profile = me,
+                            store = store,
+                            onSignOut = {
+                                store.clearSession()
+                                profile = null
+                                cameras = emptyList()
+                                watchers = emptyList()
+                                tab = 0
+                            },
+                            onMessage = ::toast,
+                        )
+                    }
                 }
             }
         }

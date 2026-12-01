@@ -54,6 +54,10 @@ class SessionStore(context: Context) {
             .getOrDefault(WallLayout.QUAD)
         set(value) = prefs.edit().putString("wall_layout", value.name).apply()
 
+    var themeMode: String
+        get() = prefs.getString("theme_mode", "system") ?: "system"
+        set(value) = prefs.edit().putString("theme_mode", value).apply()
+
     fun clearSession() {
         prefs.edit()
             .remove("token")

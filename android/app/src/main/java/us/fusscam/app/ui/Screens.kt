@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -100,26 +101,23 @@ fun SignInScreen(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Card(
-            shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+        val p = LocalApplePalette.current
+        AppleCard(modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth()) {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.fusscam_logo),
                     contentDescription = "Fuss-Cam",
-                    modifier = Modifier.size(84.dp),
+                    modifier = Modifier.size(86.dp),
                 )
-                Text("Sign in to Fuss-Cam", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("Sign in to Fuss-Cam", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = p.label)
                 Text(
                     "Passwordless Email + 6-digit OTP · Direct P2P WebRTC · Zero-PII",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                    color = p.secondaryLabel,
                 )
 
                 if (step == "email") {
@@ -128,6 +126,7 @@ fun SignInScreen(
                         onValueChange = { email = it; errorText = null },
                         label = { Text("Email address") },
                         singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -148,7 +147,7 @@ fun SignInScreen(
                             }
                         },
                         modifier = Modifier.fillMaxWidth().height(50.dp),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(50),
                     ) {
                         if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
                         else Text("Continue with Email OTP", fontWeight = FontWeight.SemiBold)
@@ -159,6 +158,7 @@ fun SignInScreen(
                         onValueChange = { otpCode = it.filter(Char::isDigit).take(6); errorText = null },
                         label = { Text("6-Digit Verification Code") },
                         singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -176,7 +176,7 @@ fun SignInScreen(
                             }
                         },
                         modifier = Modifier.fillMaxWidth().height(50.dp),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(50),
                     ) {
                         if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
                         else Text("Verify & Sign In", fontWeight = FontWeight.SemiBold)
@@ -186,18 +186,18 @@ fun SignInScreen(
                     }
                 }
 
-                statusText?.let { Text(it, color = AppleGreen, fontSize = 13.sp) }
-                errorText?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+                statusText?.let { Text(it, color = p.green, fontSize = 13.sp) }
+                errorText?.let { Text(it, color = p.red, fontSize = 13.sp) }
 
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(
                     onClick = onOpenOfflineLanWall,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(50),
                 ) {
                     Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Local LAN RTSP Wall (No Sign-In)")
+                    Text("Local LAN RTSP Wall (No Sign-In)", fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -248,28 +248,32 @@ fun CamerasScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
+            val p = LocalApplePalette.current
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text("Cameras & NVR", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Cameras & NVR", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = p.label)
                     Text(
                         "Direct P2P WebRTC · zero cloud video relay by default",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                        color = p.secondaryLabel,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { showQrScanner = true }) {
-                        Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan QR")
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan QR", tint = p.label)
                     }
                     IconButton(onClick = onRefresh) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = p.label)
                     }
-                    FilledTonalButton(onClick = { isShareMode = false; pairCode = ""; showPairDialog = true }) {
+                    FilledTonalButton(
+                        onClick = { isShareMode = false; pairCode = ""; showPairDialog = true },
+                        shape = RoundedCornerShape(50),
+                    ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Pair")
@@ -282,12 +286,12 @@ fun CamerasScreen(
             item {
                 FilledTonalButton(
                     onClick = onWatchAllWall,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(50),
                 ) {
                     Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Open All ${cameras.size} Cameras on Multi-Tile Wall")
+                    Text("Open All ${cameras.size} Cameras on Multi-Tile Wall", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -300,66 +304,65 @@ fun CamerasScreen(
             }
         } else if (cameras.isEmpty()) {
             item {
-                Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("No Cameras Linked Yet", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Tap Pair or Scan QR to link your OpenWrt CCTV-NVR or standalone camera with an 8-character OTP.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
+                val p = LocalApplePalette.current
+                AppleCard {
+                    Text("No Cameras Linked Yet", fontWeight = FontWeight.SemiBold, color = p.label)
+                    Text(
+                        "Tap Pair or Scan QR to link your OpenWrt CCTV-NVR or standalone camera with an 8-character OTP.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.secondaryLabel,
+                    )
                 }
             }
         } else {
             items(cameras, key = { it.camId }) { cam ->
-                Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(cam.label, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                                    if (cam.isNvr) {
-                                        PillBadge("NVR", AppleBlue)
-                                    }
+                val p = LocalApplePalette.current
+                AppleCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(cam.label, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = p.label)
+                                if (cam.isNvr) {
+                                    PillBadge("NVR", p.accent)
                                 }
-                                Text(
-                                    "${if (cam.role == "owner") "Owned" else "Shared (${cam.allowedChannels})"} · ${cam.camId.take(10)}",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                                )
                             }
-                            PillBadge(
-                                text = if (cam.online) "Live" else "Standby",
-                                color = if (cam.online) AppleGreen else Color(0xFF8E8E93),
+                            Text(
+                                "${if (cam.role == "owner") "Owned" else "Shared (${cam.allowedChannels})"} · ${cam.camId.take(10)}",
+                                fontSize = 12.sp,
+                                color = p.secondaryLabel,
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { onWatchCamera(cam) },
-                                shape = RoundedCornerShape(12.dp),
+                        PillBadge(
+                            text = if (cam.online) "Live" else "Standby",
+                            color = if (cam.online) p.green else Color(0xFF8E8E93),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = { onWatchCamera(cam) },
+                            shape = RoundedCornerShape(50),
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (cam.isNvr) "Open NVR (P2P)" else "Watch P2P")
+                        }
+                        if (cam.role == "owner") {
+                            Spacer(Modifier.weight(1f))
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        runCatching { api.unlinkCamera(cam.camId) }
+                                            .onSuccess { onMessage("Unlinked ${cam.label}"); onRefresh() }
+                                            .onFailure { onMessage("Unlink failed: ${it.message}") }
+                                    }
+                                },
+                                colors = ButtonDefaults.textButtonColors(contentColor = p.red),
                             ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (cam.isNvr) "Open NVR (P2P)" else "Watch P2P")
-                            }
-                            if (cam.role == "owner") {
-                                Spacer(Modifier.weight(1f))
-                                TextButton(
-                                    onClick = {
-                                        scope.launch {
-                                            runCatching { api.unlinkCamera(cam.camId) }
-                                                .onSuccess { onMessage("Unlinked ${cam.label}"); onRefresh() }
-                                                .onFailure { onMessage("Unlink failed: ${it.message}") }
-                                        }
-                                    },
-                                    colors = ButtonDefaults.textButtonColors(contentColor = AppleRed),
-                                ) {
-                                    Text("Unlink")
-                                }
+                                Text("Unlink")
                             }
                         }
                     }
@@ -370,58 +373,58 @@ fun CamerasScreen(
         // Live Viewers ("Who's Watching What")
         if (cameras.any { it.role == "owner" }) {
             item {
-                Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("Live Viewers", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            PillBadge("${watchers.size} watching", if (watchers.isNotEmpty()) AppleGreen else Color(0xFF8E8E93))
-                        }
-                        if (watchers.isEmpty()) {
-                            Text(
-                                "No one is watching right now.",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                            )
-                        } else {
-                            for (w in watchers) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = (w.viewerHint.ifBlank { "${w.viewerHashPrefix}…" }) + if (w.isOwner) " (Owner)" else " (Shared)",
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 13.sp,
-                                        )
-                                        Text(
-                                            text = buildString {
-                                                append(w.camLabel)
-                                                if (w.channel.isNotBlank()) append(" · ${w.channel}")
-                                                append(" · ")
-                                                append(if (w.plane == "relay") "VIP fMP4" else "Direct P2P")
-                                            },
-                                            fontSize = 12.sp,
-                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            scope.launch {
-                                                runCatching { api.kickViewer(w.camId, w.peerId) }
-                                                    .onSuccess { onMessage("Viewer disconnected"); onRefresh() }
-                                                    .onFailure { onMessage("Disconnect failed: ${it.message}") }
-                                            }
+                val p = LocalApplePalette.current
+                AppleCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Live Viewers", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = p.label)
+                        PillBadge("${watchers.size} watching", if (watchers.isNotEmpty()) p.green else Color(0xFF8E8E93))
+                    }
+                    if (watchers.isEmpty()) {
+                        Text(
+                            "No one is watching right now.",
+                            fontSize = 13.sp,
+                            color = p.secondaryLabel,
+                        )
+                    } else {
+                        for (w in watchers) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = (w.viewerHint.ifBlank { "${w.viewerHashPrefix}…" }) + if (w.isOwner) " (Owner)" else " (Shared)",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        color = p.label,
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(w.camLabel)
+                                            if (w.channel.isNotBlank()) append(" · ${w.channel}")
+                                            append(" · ")
+                                            append(if (w.plane == "relay") "VIP fMP4" else "Direct P2P")
                                         },
-                                        colors = ButtonDefaults.textButtonColors(contentColor = AppleRed),
-                                    ) {
-                                        Text("Disconnect")
-                                    }
+                                        fontSize = 12.sp,
+                                        color = p.secondaryLabel,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { api.kickViewer(w.camId, w.peerId) }
+                                                .onSuccess { onMessage("Viewer disconnected"); onRefresh() }
+                                                .onFailure { onMessage("Disconnect failed: ${it.message}") }
+                                        }
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = p.red),
+                                ) {
+                                    Text("Disconnect")
                                 }
                             }
                         }
@@ -503,6 +506,7 @@ fun LanRtspScreen(
     profiles: List<LanRtspProfile>,
     onSaveProfiles: (List<LanRtspProfile>) -> Unit,
     onLaunchWall: (List<LanRtspProfile>) -> Unit,
+    onBackToSignIn: (() -> Unit)? = null,
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
@@ -515,6 +519,7 @@ fun LanRtspScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
+            val p = LocalApplePalette.current
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -522,17 +527,27 @@ fun LanRtspScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("LAN RTSP Wall", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("LAN RTSP Wall", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = p.label)
                     Text(
                         "Direct hardware-decoded RTSP (TCP/UDP) · works offline on local Wi-Fi",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                        color = p.secondaryLabel,
                     )
                 }
-                FilledTonalButton(onClick = { name = ""; subUrl = "rtsp://"; mainUrl = ""; transport = RtspTransport.TCP; showAddDialog = true }) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Add")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (onBackToSignIn != null) {
+                        OutlinedButton(onClick = onBackToSignIn, shape = RoundedCornerShape(50)) {
+                            Text("Sign In")
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = { name = ""; subUrl = "rtsp://"; mainUrl = ""; transport = RtspTransport.TCP; showAddDialog = true },
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add")
+                    }
                 }
             }
         }
@@ -543,7 +558,7 @@ fun LanRtspScreen(
                 Button(
                     onClick = { onLaunchWall(active) },
                     modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(50),
                 ) {
                     Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
@@ -554,38 +569,39 @@ fun LanRtspScreen(
 
         if (profiles.isEmpty()) {
             item {
-                Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("No Local RTSP Streams Saved", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Add local MediaMTX or IP camera RTSP URLs (substream for grid wall + optional HD main stream when focused). Stored locally on this device only.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
+                val p = LocalApplePalette.current
+                AppleCard {
+                    Text("No Local RTSP Streams Saved", fontWeight = FontWeight.SemiBold, color = p.label)
+                    Text(
+                        "Add local MediaMTX or IP camera RTSP URLs (substream for grid wall + optional HD main stream when focused). Stored locally on this device only.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.secondaryLabel,
+                    )
                 }
             }
         } else {
-            items(profiles, key = { it.id }) { p ->
-                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            items(profiles, key = { it.id }) { prof ->
+                val pal = LocalApplePalette.current
+                AppleCard {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                PillBadge(p.transport.label, AppleBlue)
+                                Text(prof.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = pal.label)
+                                PillBadge(prof.transport.label, pal.accent)
                             }
-                            Text(p.subUrl, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
-                            if (p.mainUrl.isNotBlank()) {
-                                Text("HD: ${p.mainUrl}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = AppleGreen)
+                            Text(prof.subUrl, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = pal.secondaryLabel)
+                            if (prof.mainUrl.isNotBlank()) {
+                                Text("HD: ${prof.mainUrl}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = pal.green)
                             }
                         }
-                        IconButton(onClick = { onLaunchWall(listOf(p)) }) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "Watch")
+                        IconButton(onClick = { onLaunchWall(listOf(prof)) }) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = "Watch", tint = pal.accent)
                         }
-                        IconButton(onClick = { onSaveProfiles(profiles.filterNot { it.id == p.id }) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = AppleRed)
+                        IconButton(onClick = { onSaveProfiles(profiles.filterNot { it.id == prof.id }) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = pal.red)
                         }
                     }
                 }
@@ -685,86 +701,91 @@ fun ShareScreen(
         }
         if (ownedCameras.isEmpty()) {
             item {
-                Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                    Text("Pair an NVR or camera first to share access.", Modifier.padding(20.dp))
+                val p = LocalApplePalette.current
+                AppleCard {
+                    Text("Pair an NVR or camera first to share access.", color = p.secondaryLabel)
                 }
             }
         } else {
             item {
-                Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            for (cam in ownedCameras) {
-                                FilterChip(
-                                    selected = selectedCam?.camId == cam.camId,
-                                    onClick = { selectedCam = cam },
-                                    label = { Text(cam.label) },
-                                )
-                            }
-                        }
-                        OutlinedTextField(
-                            value = friendEmail,
-                            onValueChange = { friendEmail = it },
-                            label = { Text("Friend Email (optional — leave blank for link)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (selectedCam?.isNvr == true) {
-                            OutlinedTextField(
-                                value = allowedChannels,
-                                onValueChange = { allowedChannels = it },
-                                label = { Text("Allowed NVR Channels (blank = all, e.g. cam1_sub)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
+                val p = LocalApplePalette.current
+                AppleCard {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (cam in ownedCameras) {
+                            FilterChip(
+                                selected = selectedCam?.camId == cam.camId,
+                                onClick = { selectedCam = cam },
+                                label = { Text(cam.label) },
                             )
                         }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Include Audio")
-                            Switch(checked = allowAudio, onCheckedChange = { allowAudio = it })
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Allow My VIP Quota")
-                            Switch(checked = allowVip, onCheckedChange = { allowVip = it })
-                        }
-                        Button(
-                            onClick = {
-                                val cam = selectedCam ?: return@Button
-                                scope.launch {
-                                    runCatching {
-                                        api.createShare(
-                                            camId = cam.camId,
-                                            friendEmail = friendEmail.ifBlank { null },
-                                            scope = if (allowAudio) "view_audio" else "view",
-                                            allowedChannels = allowedChannels.ifBlank { null },
-                                            expiresHours = 24,
-                                            allowOwnerVip = allowVip,
-                                        )
-                                    }.onSuccess { res ->
-                                        created = res
-                                        friendEmail = ""
-                                        allowedChannels = ""
-                                        reloadShares()
-                                        onMessage(if (res.delivered) "Share invite emailed!" else "Invite link created!")
-                                    }.onFailure {
-                                        onMessage("Share failed: ${it.message}")
-                                    }
-                                }
-                            },
+                    }
+                    OutlinedTextField(
+                        value = friendEmail,
+                        onValueChange = { friendEmail = it },
+                        label = { Text("Friend Email (optional — leave blank for link)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (selectedCam?.isNvr == true) {
+                        OutlinedTextField(
+                            value = allowedChannels,
+                            onValueChange = { allowedChannels = it },
+                            label = { Text("Allowed NVR Channels (blank = all, e.g. cam1_sub)") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                        ) { Text("Create Single-Use Invite") }
-
-                        created?.let { res ->
-                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("Invite Code: ${res.inviteCode}", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                                    Text(res.inviteUrl, fontSize = 12.sp)
-                                    TextButton(onClick = {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("Invite", res.inviteUrl))
-                                        onMessage("Invite link copied")
-                                    }) { Text("Copy Invite Link") }
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Include Audio", color = p.label)
+                        Switch(checked = allowAudio, onCheckedChange = { allowAudio = it })
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Allow My VIP Quota", color = p.label)
+                        Switch(checked = allowVip, onCheckedChange = { allowVip = it })
+                    }
+                    Button(
+                        onClick = {
+                            val cam = selectedCam ?: return@Button
+                            scope.launch {
+                                runCatching {
+                                    api.createShare(
+                                        camId = cam.camId,
+                                        friendEmail = friendEmail.ifBlank { null },
+                                        scope = if (allowAudio) "view_audio" else "view",
+                                        allowedChannels = allowedChannels.ifBlank { null },
+                                        expiresHours = 24,
+                                        allowOwnerVip = allowVip,
+                                    )
+                                }.onSuccess { res ->
+                                    created = res
+                                    friendEmail = ""
+                                    allowedChannels = ""
+                                    reloadShares()
+                                    onMessage(if (res.delivered) "Share invite emailed!" else "Invite link created!")
+                                }.onFailure {
+                                    onMessage("Share failed: ${it.message}")
                                 }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(50),
+                    ) { Text("Create Single-Use Invite", fontWeight = FontWeight.SemiBold) }
+
+                    created?.let { res ->
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = p.segTrack),
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Invite Code: ${res.inviteCode}", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = p.label)
+                                Text(res.inviteUrl, fontSize = 12.sp, color = p.secondaryLabel)
+                                TextButton(onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Invite", res.inviteUrl))
+                                    onMessage("Invite link copied")
+                                }) { Text("Copy Invite Link") }
                             }
                         }
                     }
@@ -772,20 +793,22 @@ fun ShareScreen(
             }
 
             item {
-                Text("Active Shares (${shares.size})", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text("Active Shares (${shares.size})", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = LocalApplePalette.current.label)
             }
             items(shares, key = { it.shareId }) { s ->
-                Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                val p = LocalApplePalette.current
+                AppleCard {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(
                                 text = s.claimedHint.ifBlank { s.recipientHint.ifBlank { s.recipientPrefix } },
                                 fontWeight = FontWeight.SemiBold,
+                                color = p.label,
                             )
                             Text(
                                 text = "Ch: ${s.allowedChannels} · ${if (s.claimed) "Active" else "Pending"}",
                                 fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                                color = p.secondaryLabel,
                             )
                         }
                         TextButton(
@@ -796,7 +819,7 @@ fun ShareScreen(
                                         .onSuccess { onMessage("Share revoked"); reloadShares() }
                                 }
                             },
-                            colors = ButtonDefaults.textButtonColors(contentColor = AppleRed),
+                            colors = ButtonDefaults.textButtonColors(contentColor = p.red),
                         ) { Text("Revoke") }
                     }
                 }
@@ -814,6 +837,7 @@ fun AccountScreen(
     onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val p = LocalApplePalette.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -821,46 +845,45 @@ fun AccountScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("Account", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Opaque User Hash", fontWeight = FontWeight.SemiBold)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        profile.userHash,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("user_hash", profile.userHash))
-                        onMessage("User hash copied")
-                    }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
-                    }
+        Text("Account", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = p.label)
+        AppleCard {
+            Text("Opaque User Hash", fontWeight = FontWeight.SemiBold, color = p.label)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    profile.userHash,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = p.secondaryLabel,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("user_hash", profile.userHash))
+                    onMessage("User hash copied")
+                }) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = p.accent)
                 }
-                if (profile.emailHint.isNotBlank()) {
-                    Text("Masked Hint: ${profile.emailHint}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
-                }
-                if (profile.isVip) {
-                    val usedMin = profile.usedSecToday / 60.0
-                    val remMin = (profile.remainingSecToday + 59) / 60
-                    val pct = (usedMin / profile.dailyMinutesLimit.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
-                    PillBadge("Hand-Picked VIP · ${remMin}m left today", ApplePurple)
-                    LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
-                    Text("${String.format("%.1f", usedMin)} / ${profile.dailyMinutesLimit} min used today", fontSize = 12.sp)
-                } else {
-                    PillBadge("Standard Direct P2P (STUN)", AppleGreen)
-                }
-                Text("Server: ${store.serverUrl}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
             }
+            if (profile.emailHint.isNotBlank()) {
+                Text("Masked Hint: ${profile.emailHint}", fontSize = 13.sp, color = p.secondaryLabel)
+            }
+            if (profile.isVip) {
+                val usedMin = profile.usedSecToday / 60.0
+                val remMin = (profile.remainingSecToday + 59) / 60
+                val pct = (usedMin / profile.dailyMinutesLimit.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
+                PillBadge("Hand-Picked VIP · ${remMin}m left today", p.purple)
+                LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
+                Text("${String.format("%.1f", usedMin)} / ${profile.dailyMinutesLimit} min used today", fontSize = 12.sp, color = p.secondaryLabel)
+            } else {
+                PillBadge("Standard Direct P2P (STUN)", p.green)
+            }
+            Text("Server: ${store.serverUrl}", fontSize = 12.sp, color = p.secondaryLabel)
         }
         Button(
             onClick = onSignOut,
-            colors = ButtonDefaults.buttonColors(containerColor = AppleRed),
+            colors = ButtonDefaults.buttonColors(containerColor = p.red),
             modifier = Modifier.fillMaxWidth().height(48.dp),
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(50),
         ) {
             Text("Sign Out", fontWeight = FontWeight.SemiBold, color = Color.White)
         }

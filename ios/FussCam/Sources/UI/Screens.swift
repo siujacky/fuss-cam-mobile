@@ -5,6 +5,8 @@ struct SignInView: View {
     let onSignedIn: (UserProfile) -> Void
     let onOfflineLan: () -> Void
 
+    @AppStorage("fc_theme_mode") private var themeMode: String = "system"
+    @Environment(\.colorScheme) private var colorScheme
     @State private var email = ""
     @State private var otpCode = ""
     @State private var step = "email"
@@ -13,90 +15,141 @@ struct SignInView: View {
     @State private var errorText: String?
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                Spacer(minLength: 32)
-                Image("FussCamLogo")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 88, height: 88)
+        ZStack {
+            Color(.systemGroupedBackground).ignoresSafeArea()
 
-                Text("Sign in to Fuss-Cam")
-                    .font(.title2.bold())
-                Text("Passwordless Email + 6-digit OTP · Direct P2P WebRTC · Zero-PII")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-
-                if step == "email" {
-                    TextField("Email address", text: $email)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(14)
-                        .background(Color(.secondarySystemBackground))
-                        .cornerRadius(12)
-
-                    Button(action: sendOtp) {
-                        Group {
-                            if busy {
-                                ProgressView().tint(.white)
-                            } else {
-                                Text("Continue with Email OTP").fontWeight(.semibold)
-                            }
+            ScrollView {
+                VStack(spacing: 18) {
+                    HStack {
+                        HStack(spacing: 8) {
+                            Image("FussCamLogo")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 28, height: 28)
+                            Text("Fuss-Cam")
+                                .font(.headline.bold())
+                            Text("Zero-PII")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.green.opacity(0.16))
+                                .foregroundColor(.green)
+                                .clipShape(Capsule())
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy || !email.contains("@"))
-                } else {
-                    TextField("6-Digit Verification Code", text: $otpCode)
-                        .keyboardType(.numberPad)
-                        .padding(14)
-                        .background(Color(.secondarySystemBackground))
-                        .cornerRadius(12)
-
-                    Button(action: verifyOtp) {
-                        Group {
-                            if busy {
-                                ProgressView().tint(.white)
-                            } else {
-                                Text("Verify & Sign In").fontWeight(.semibold)
-                            }
+                        Spacer()
+                        Button(action: {
+                            themeMode = (colorScheme == .dark) ? "light" : "dark"
+                        }) {
+                            Image(systemName: colorScheme == .dark ? "sun.max.fill" : "moon.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 34, height: 34)
+                                .background(Color(.secondarySystemGroupedBackground))
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy || otpCode.trimmingCharacters(in: .whitespaces).count != 6)
+                    .padding(.bottom, 10)
 
-                    Button("Use a different email") {
-                        step = "email"
-                        otpCode = ""
-                        statusText = nil
+                    VStack(spacing: 16) {
+                        Image("FussCamLogo")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 84, height: 84)
+                            .padding(.top, 4)
+
+                        Text("Sign in to Fuss-Cam")
+                            .font(.title2.bold())
+                        Text("Passwordless Email + 6-digit OTP · Direct P2P WebRTC · Zero-PII")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+
+                        if step == "email" {
+                            TextField("Email address", text: $email)
+                                .keyboardType(.emailAddress)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(14)
+                                .background(Color(.tertiarySystemGroupedBackground))
+                                .cornerRadius(12)
+
+                            Button(action: sendOtp) {
+                                Group {
+                                    if busy {
+                                        ProgressView().tint(.white)
+                                    } else {
+                                        Text("Continue with Email OTP").fontWeight(.semibold)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(red: 0.0, green: 0.443, blue: 0.89))
+                            .clipShape(Capsule())
+                            .disabled(busy || !email.contains("@"))
+                        } else {
+                            TextField("6-Digit Verification Code", text: $otpCode)
+                                .keyboardType(.numberPad)
+                                .padding(14)
+                                .background(Color(.tertiarySystemGroupedBackground))
+                                .cornerRadius(12)
+
+                            Button(action: verifyOtp) {
+                                Group {
+                                    if busy {
+                                        ProgressView().tint(.white)
+                                    } else {
+                                        Text("Verify & Sign In").fontWeight(.semibold)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(red: 0.0, green: 0.443, blue: 0.89))
+                            .clipShape(Capsule())
+                            .disabled(busy || otpCode.trimmingCharacters(in: .whitespaces).count != 6)
+
+                            Button("Use a different email") {
+                                step = "email"
+                                otpCode = ""
+                                statusText = nil
+                            }
+                            .font(.footnote)
+                        }
+
+                        if let st = statusText {
+                            Text(st).font(.footnote).foregroundColor(.green)
+                        }
+                        if let err = errorText {
+                            Text(err).font(.footnote).foregroundColor(.red)
+                        }
+
+                        Divider().padding(.vertical, 4)
+
+                        Button(action: onOfflineLan) {
+                            Label("Local LAN RTSP Wall (No Sign-In)", systemImage: "square.grid.2x2")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.bordered)
+                        .clipShape(Capsule())
                     }
-                    .font(.footnote)
+                    .padding(22)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .cornerRadius(22)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22)
+                            .stroke(Color(.separator).opacity(0.35), lineWidth: 0.5)
+                    )
                 }
-
-                if let st = statusText {
-                    Text(st).font(.footnote).foregroundColor(.green)
-                }
-                if let err = errorText {
-                    Text(err).font(.footnote).foregroundColor(.red)
-                }
-
-                Divider().padding(.vertical, 6)
-
-                Button(action: onOfflineLan) {
-                    Label("Local LAN RTSP Wall (No Sign-In)", systemImage: "square.grid.2x2")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(.bordered)
+                .padding(20)
+                .frame(maxWidth: 480)
+                .frame(maxWidth: .infinity)
             }
-            .padding(24)
-            .frame(maxWidth: 460)
         }
     }
 
@@ -408,8 +461,8 @@ struct LanRtspTabView: View {
             }
             .navigationTitle("LAN RTSP Wall")
             .toolbar {
-                if let back = onBackToSignIn {
-                    ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if let back = onBackToSignIn {
                         Button("Sign In", action: back)
                     }
                 }
@@ -594,9 +647,20 @@ struct AccountTabView: View {
     let onSignOut: () -> Void
     let onBanner: (String) -> Void
 
+    @AppStorage("fc_theme_mode") private var themeMode: String = "system"
+
     var body: some View {
         NavigationView {
             List {
+                Section(header: Text("Appearance")) {
+                    Picker("Appearance", selection: $themeMode) {
+                        Text("System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Section(header: Text("Zero-PII Identity")) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Opaque User Hash").font(.caption).foregroundColor(.secondary)

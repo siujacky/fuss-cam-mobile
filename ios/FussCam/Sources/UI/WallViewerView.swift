@@ -221,10 +221,10 @@ struct WallViewerView: View {
                 Label("Back", systemImage: "chevron.left")
                     .font(.subheadline.bold())
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.75))
+                    .padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
                     .foregroundColor(.white)
-                    .cornerRadius(14)
             }
 
             Spacer()
@@ -240,11 +240,11 @@ struct WallViewerView: View {
                 }) {
                     Label(focusedId != nil ? "Wall" : layout.rawValue, systemImage: "square.grid.2x2")
                         .font(.subheadline.bold())
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.75))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
                         .foregroundColor(.white)
-                        .cornerRadius(14)
                 }
             }
 
@@ -254,24 +254,25 @@ struct WallViewerView: View {
             }) {
                 Text(aspectMode.rawValue)
                     .font(.subheadline.bold())
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.75))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
                     .foregroundColor(.white)
-                    .cornerRadius(14)
             }
 
             Button(action: { muted.toggle() }) {
                 Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.subheadline)
                     .padding(10)
-                    .background(Color.black.opacity(0.75))
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
                     .foregroundColor(muted ? .white : .green)
-                    .cornerRadius(14)
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
+        .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder

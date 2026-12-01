@@ -298,35 +298,29 @@ fun WallPlayerScreen(
                     }
                 }
 
-                // Floating Immersive Overlay Controls (large touch targets: Back, Layout, Fit/Fill, Audio, Exit Fullscreen)
+                // Floating Immersive Apple Glassmorphic Overlay Controls
                 if (immersive && showOverlay) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .background(Color(0xAA000000))
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        FilledTonalButton(
+                        AppleGlassPillButton(
                             onClick = {
                                 immersive = false
                                 showOverlay = true
                             },
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = Color(0xCC242938),
-                                contentColor = Color.White,
-                            ),
                         ) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Back", fontWeight = FontWeight.SemiBold)
+                            Text("Back", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (sources.size > 1) {
-                                FilledTonalButton(
+                                AppleGlassPillButton(
                                     onClick = {
                                         if (focusedId != null) {
                                             focusedId = null
@@ -341,55 +335,38 @@ fun WallPlayerScreen(
                                             onLayoutChanged(next)
                                         }
                                     },
-                                    colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = Color(0xCC242938),
-                                        contentColor = Color.White,
-                                    ),
                                 ) {
-                                    Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(if (focusedId != null) "Wall" else layout.label)
+                                    Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Text(if (focusedId != null) "Wall" else layout.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
-                            FilledTonalButton(
+                            AppleGlassPillButton(
                                 onClick = {
                                     val next = if (aspectMode == AspectMode.FIT) AspectMode.FILL else AspectMode.FIT
                                     aspectMode = next
                                     onAspectChanged(next)
                                 },
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = Color(0xCC242938),
-                                    contentColor = Color.White,
-                                ),
                             ) {
-                                Icon(Icons.Default.AspectRatio, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(aspectMode.label)
+                                Icon(Icons.Default.AspectRatio, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Text(aspectMode.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
-                            FilledTonalButton(
+                            AppleGlassPillButton(
                                 onClick = { muted = !muted },
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = Color(0xCC242938),
-                                    contentColor = if (muted) Color.White else AppleGreen,
-                                ),
+                                tint = if (muted) Color.White else AppleGreen,
                             ) {
                                 Icon(
                                     if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                                     contentDescription = "Audio",
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(17.dp),
                                 )
                             }
-                            FilledTonalButton(
+                            AppleGlassPillButton(
                                 onClick = {
                                     immersive = false
                                     showOverlay = true
                                 },
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = Color(0xCC242938),
-                                    contentColor = Color.White,
-                                ),
                             ) {
-                                Icon(Icons.Default.FullscreenExit, contentDescription = "Exit Fullscreen", modifier = Modifier.size(18.dp))
+                                Icon(Icons.Default.FullscreenExit, contentDescription = "Exit Fullscreen", modifier = Modifier.size(17.dp))
                             }
                         }
                     }
