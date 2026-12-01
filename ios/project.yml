@@ -1,0 +1,59 @@
+name: FussCam
+options:
+  bundleIdPrefix: us.fusscam
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    from: "130.0.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  FussCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: FussCam/Sources
+      - path: FussCam/Resources/Assets.xcassets
+    info:
+      path: FussCam/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: us.fusscam.app
+        INFOPLIST_FILE: FussCam/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_BITCODE: NO
+    dependencies:
+      - package: WebRTC
+
+  FussCamTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: FussCamTests
+    dependencies:
+      - target: FussCam
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: us.fusscam.app.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  FussCam:
+    build:
+      targets:
+        FussCam: all
+        FussCamTests: [test]
+    test:
+      targets:
+        - FussCamTests

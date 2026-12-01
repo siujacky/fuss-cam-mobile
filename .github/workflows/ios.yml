@@ -1,0 +1,163 @@
+name: iOS Build, Test & TestFlight/Ad-Hoc IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & Swift Versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen & Verify CocoaPods
+        run: |
+          brew install xcodegen
+          pod --version
+
+      - name: Generate Xcode Project & Install CocoaPods (MobileVLCKit)
+        working-directory: ios
+        run: |
+          xcodegen generate --spec project.yml
+          pod install --repo-update
+
+      - name: Run iOS Simulator XCTest Suite
+        working-directory: ios
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone --json | python3 -c "import sys,json; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for r in sorted(d.keys(), reverse=True) for x in d[r] if x.get('isAvailable') and 'iPhone' in x.get('name','')))")
+          echo "Using Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -workspace FussCam.xcworkspace \
+            -scheme FussCam \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Signed TestFlight / Ad-Hoc IPA (when Apple Secrets are configured)
+        id: signed_build
+        if: ${{ secrets.APPLE_CERT_P12_BASE64 != '' && secrets.APPLE_PROVISION_PROFILE_BASE64 != '' }}
+        working-directory: ios
+        env:
+          CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.APPLE_PROVISION_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          EXPORT_METHOD: ${{ secrets.APPLE_EXPORT_METHOD || 'app-store-connect' }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/fusscam-build.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -hex 16)
+          CERT_PATH="$RUNNER_TEMP/dist.p12"
+          PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+
+          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+          echo "$PROFILE_B64" | base64 --decode > "$PROFILE_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_UUID=$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin)
+          PROFILE_NAME=$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin)
+          SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          xcodebuild archive \
+            -workspace FussCam.xcworkspace \
+            -scheme FussCam \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/FussCam.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>us.fusscam.app</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          mkdir -p "$RUNNER_TEMP/ipa-out"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/FussCam.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/ipa-out"
+          ls -lh "$RUNNER_TEMP/ipa-out"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Optional Upload to TestFlight (App Store Connect API)
+        if: ${{ steps.signed_build.outputs.signed == 'true' && secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_PRIVATE_KEY_BASE64 != '' }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.private_keys"
+          echo "$ASC_KEY_B64" | base64 --decode > "$HOME/.private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          xcrun altool --upload-app --type ios \
+            -f "$RUNNER_TEMP/ipa-out/FussCam.ipa" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Build Verified Unsigned iOS Device IPA (fallback before Apple Secrets are added)
+        if: ${{ steps.signed_build.outputs.signed != 'true' }}
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -workspace FussCam.xcworkspace \
+            -scheme FussCam \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/FussCam.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          mkdir -p "$RUNNER_TEMP/ipa-out/Payload"
+          cp -R "$RUNNER_TEMP/FussCam.xcarchive/Products/Applications/FussCam.app" "$RUNNER_TEMP/ipa-out/Payload/"
+          (cd "$RUNNER_TEMP/ipa-out" && zip -qr FussCam-unsigned.ipa Payload)
+          rm -rf "$RUNNER_TEMP/ipa-out/Payload"
+          ls -lh "$RUNNER_TEMP/ipa-out"
+
+      - name: Clean Up Ephemeral Signing Keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/fusscam-build.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/profile.mobileprovision" "$HOME/.private_keys"/AuthKey_*.p8 2>/dev/null || true
+
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuss-cam-ios-ipa
+          path: ${{ runner.temp }}/ipa-out/*.ipa
+          retention-days: 30

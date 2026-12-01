@@ -1,0 +1,33 @@
+# Secrets & signing material (NEVER commit!)
+*.p12
+*.cer
+*.mobileprovision
+*.jks
+*.keystore
+keystore.properties
+local.properties
+*.env
+.env*
+
+# Build artifacts
+*.apk
+*.aab
+*.ipa
+*.xcarchive
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/*.iml
+ios/Pods/
+ios/FussCam.xcodeproj/
+ios/FussCam.xcworkspace/
+ios/build/
+ios/DerivedData/
+ios/.swiftpm/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
