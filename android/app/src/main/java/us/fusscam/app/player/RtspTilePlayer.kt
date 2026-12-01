@@ -8,6 +8,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import kotlinx.coroutines.CoroutineScope
@@ -53,8 +54,13 @@ class RtspTilePlayer(
     private var retryJob: Job? = null
     private var released = false
     private var currentHd = preferHd
+    private var fallbackToSub = false
 
-    val player: ExoPlayer = ExoPlayer.Builder(context.applicationContext)
+    val player: ExoPlayer = ExoPlayer.Builder(
+        context.applicationContext,
+        DefaultRenderersFactory(context.applicationContext)
+            .setEnableDecoderFallback(true),
+    )
         .setLoadControl(
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
@@ -95,6 +101,15 @@ class RtspTilePlayer(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    val isDecoderErr = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+                    if (isDecoderErr && currentHd && !fallbackToSub &&
+                        profile.mainUrl.isNotBlank() && profile.subUrl != profile.mainUrl
+                    ) {
+                        fallbackToSub = true
+                        start(preferHd = false)
+                        return
+                    }
                     scheduleReconnect(error.errorCodeName)
                 }
             })
@@ -102,9 +117,9 @@ class RtspTilePlayer(
 
     fun start(preferHd: Boolean = currentHd) {
         if (released) return
-        currentHd = preferHd
+        currentHd = preferHd && !fallbackToSub
         retryJob?.cancel()
-        val url = profile.urlFor(preferHd)
+        val url = profile.urlFor(currentHd)
         _state.value = _state.value.copy(status = "Connecting…", playing = false, error = null)
         runCatching {
             val source = RtspMediaSource.Factory()
