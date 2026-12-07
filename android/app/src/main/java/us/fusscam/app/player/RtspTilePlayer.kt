@@ -120,6 +120,14 @@ class RtspTilePlayer(
         currentHd = preferHd && !fallbackToSub
         retryJob?.cancel()
         val url = profile.urlFor(currentHd)
+        if (!WallStateLogic.isValidRtspUrl(url)) {
+            _state.value = _state.value.copy(
+                status = "Invalid RTSP URL",
+                playing = false,
+                error = "URL must start with rtsp:// or rtsps://",
+            )
+            return
+        }
         _state.value = _state.value.copy(status = "Connecting…", playing = false, error = null)
         runCatching {
             val source = RtspMediaSource.Factory()
@@ -132,6 +140,17 @@ class RtspTilePlayer(
         }.onFailure { err ->
             scheduleReconnect(err.message ?: "RTSP error")
         }
+    }
+
+    fun pause() {
+        if (released) return
+        retryJob?.cancel()
+        retryJob = null
+        runCatching {
+            player.playWhenReady = false
+            player.stop()
+        }
+        _state.value = _state.value.copy(status = "Paused", playing = false)
     }
 
     fun setMuted(muted: Boolean) {

@@ -19,7 +19,7 @@ struct FussCamApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack(alignment: .top) {
-                if let sources = activeWallSources {
+                if let sources = activeWallSources, !sources.isEmpty {
                     WallViewerView(
                         api: api,
                         sources: sources,
@@ -27,6 +27,7 @@ struct FussCamApp: App {
                         initialAspect: store.aspectMode,
                         onAspectChanged: { store.aspectMode = $0 },
                         onLayoutChanged: { store.wallLayout = $0 },
+                        onUnauthorized: handleUnauthorized,
                         onExit: { activeWallSources = nil }
                     )
                 } else if let me = profile {
@@ -40,8 +41,14 @@ struct FussCamApp: App {
                             onRefresh: { refreshCloud() },
                             onWatch: { cam in activeWallSources = [.cloudWebRtc(camera: cam)] },
                             onWatchAll: {
-                                activeWallSources = cameras.filter { $0.supportsWebRtc }.map { .cloudWebRtc(camera: $0) }
+                                let eligible = cameras.filter { $0.supportsWebRtc }
+                                if eligible.isEmpty {
+                                    showBanner("No WebRTC cameras available")
+                                } else {
+                                    activeWallSources = eligible.map { .cloudWebRtc(camera: $0) }
+                                }
                             },
+                            onUnauthorized: handleUnauthorized,
                             onBanner: showBanner
                         )
                         .tabItem { Label("Cameras", systemImage: "video.fill") }
@@ -53,7 +60,11 @@ struct FussCamApp: App {
                                 store.saveLanProfiles(list)
                             },
                             onLaunchWall: { list in
-                                activeWallSources = list.map { .localRtsp(profile: $0) }
+                                if list.isEmpty {
+                                    showBanner("Add at least one LAN RTSP camera first")
+                                } else {
+                                    activeWallSources = list.map { .localRtsp(profile: $0) }
+                                }
                             }
                         )
                         .tabItem { Label("LAN Wall", systemImage: "square.grid.2x2.fill") }
@@ -61,6 +72,7 @@ struct FussCamApp: App {
                         ShareTabView(
                             api: api,
                             ownedCameras: cameras.filter { $0.role == "owner" },
+                            onUnauthorized: handleUnauthorized,
                             onBanner: showBanner
                         )
                         .tabItem { Label("Share", systemImage: "person.2.fill") }
@@ -86,7 +98,11 @@ struct FussCamApp: App {
                             store.saveLanProfiles(list)
                         },
                         onLaunchWall: { list in
-                            activeWallSources = list.map { .localRtsp(profile: $0) }
+                            if list.isEmpty {
+                                showBanner("Add at least one LAN RTSP camera first")
+                            } else {
+                                activeWallSources = list.map { .localRtsp(profile: $0) }
+                            }
                         },
                         onBackToSignIn: { offlineLanMode = false }
                     )
@@ -120,7 +136,7 @@ struct FussCamApp: App {
             }
             .onOpenURL { url in
                 let parsed = WallStateLogic.parseQrCode(url.absoluteString)
-                if parsed.kind == "claim" || parsed.kind == "share" {
+                if (parsed.kind == "claim" || parsed.kind == "share"), !parsed.code.isEmpty {
                     pendingDeepLink = parsed
                 }
             }
@@ -138,6 +154,18 @@ struct FussCamApp: App {
         }
     }
 
+    private func handleUnauthorized() {
+        DispatchQueue.main.async {
+            store.clearSession()
+            profile = nil
+            cameras = []
+            watchers = []
+            activeWallSources = nil
+            loadingCams = false
+            showBanner("Session expired — please sign in again")
+        }
+    }
+
     private func refreshCloud() {
         guard !store.token.isEmpty else { return }
         loadingCams = true
@@ -147,7 +175,13 @@ struct FussCamApp: App {
                 let cams = try await api.listCameras()
                 let watch: [LiveWatcher]
                 if cams.contains(where: { $0.role == "owner" }) {
-                    watch = (try? await api.listWatchers()) ?? []
+                    do {
+                        watch = try await api.listWatchers()
+                    } catch FussCamAPIError.httpError(let statusCode, let msg) where statusCode == 401 {
+                        throw FussCamAPIError.httpError(statusCode: statusCode, message: msg)
+                    } catch {
+                        watch = []
+                    }
                 } else {
                     watch = []
                 }
@@ -157,6 +191,8 @@ struct FussCamApp: App {
                     watchers = watch
                     loadingCams = false
                 }
+            } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+                handleUnauthorized()
             } catch {
                 await MainActor.run {
                     loadingCams = false

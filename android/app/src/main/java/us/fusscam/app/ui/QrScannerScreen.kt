@@ -24,6 +24,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,8 +46,56 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Extracts a tightly packed width*height Y-luma byte array from an Android YUV_420_888
+ * plane, respecting non-trivial rowStride padding and pixelStride.
+ */
+internal fun extractYPlaneTight(
+    buffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int,
+): ByteArray {
+    val dup = buffer.duplicate()
+    dup.rewind()
+    val packed = ByteArray(width * height)
+    if (width <= 0 || height <= 0) return packed
+    if (pixelStride == 1 && rowStride == width && dup.remaining() >= packed.size) {
+        dup.get(packed, 0, packed.size)
+        return packed
+    }
+    val safeRowStride = rowStride.coerceAtLeast(width)
+    val safePixelStride = pixelStride.coerceAtLeast(1)
+    val rowBuf = ByteArray(safeRowStride)
+    for (row in 0 until height) {
+        val remaining = dup.remaining()
+        if (remaining <= 0) break
+        val toRead = if (row == height - 1) {
+            minOf(remaining, (width - 1) * safePixelStride + 1)
+        } else {
+            minOf(remaining, safeRowStride)
+        }
+        dup.get(rowBuf, 0, toRead)
+        val dstOffset = row * width
+        if (safePixelStride == 1) {
+            System.arraycopy(rowBuf, 0, packed, dstOffset, minOf(width, toRead))
+        } else {
+            for (col in 0 until width) {
+                val srcIdx = col * safePixelStride
+                if (srcIdx < toRead) {
+                    packed[dstOffset + col] = rowBuf[srcIdx]
+                }
+            }
+        }
+    }
+    return packed
+}
 
 /**
  * 100% Google-Play-Services-free QR Scanner (CameraX + ZXing) — works natively on
@@ -101,10 +150,20 @@ fun QrScannerDialog(
                             .background(Color.Black)
                     ) {
                         val scanned = remember { AtomicBoolean(false) }
+                        val disposed = remember { AtomicBoolean(false) }
+                        val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
                         val executor = remember { Executors.newSingleThreadExecutor() }
                         val reader = remember {
                             MultiFormatReader().apply {
                                 setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+                            }
+                        }
+
+                        DisposableEffect(Unit) {
+                            onDispose {
+                                disposed.set(true)
+                                runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+                                runCatching { executor.shutdown() }
                             }
                         }
 
@@ -114,8 +173,14 @@ fun QrScannerDialog(
                                 val previewView = PreviewView(ctx)
                                 val future = ProcessCameraProvider.getInstance(ctx)
                                 future.addListener({
+                                    if (disposed.get()) return@addListener
                                     runCatching {
                                         val provider = future.get()
+                                        if (disposed.get()) {
+                                            provider.unbindAll()
+                                            return@addListener
+                                        }
+                                        cameraProviderRef.set(provider)
                                         val preview = Preview.Builder().build().also {
                                             it.surfaceProvider = previewView.surfaceProvider
                                         }
@@ -124,13 +189,17 @@ fun QrScannerDialog(
                                             .build()
                                         analysis.setAnalyzer(executor) { proxy ->
                                             try {
-                                                if (scanned.get()) return@setAnalyzer
+                                                if (disposed.get() || scanned.get()) return@setAnalyzer
                                                 val plane = proxy.planes[0]
-                                                val buf = plane.buffer
-                                                val bytes = ByteArray(buf.remaining())
-                                                buf.get(bytes)
+                                                val packed = extractYPlaneTight(
+                                                    buffer = plane.buffer,
+                                                    width = proxy.width,
+                                                    height = proxy.height,
+                                                    rowStride = plane.rowStride,
+                                                    pixelStride = plane.pixelStride,
+                                                )
                                                 val source = PlanarYUVLuminanceSource(
-                                                    bytes,
+                                                    packed,
                                                     proxy.width,
                                                     proxy.height,
                                                     0,
@@ -141,8 +210,10 @@ fun QrScannerDialog(
                                                 )
                                                 val bmp = BinaryBitmap(HybridBinarizer(source))
                                                 val decoded = reader.decodeWithState(bmp).text
-                                                if (!decoded.isNullOrBlank() && scanned.compareAndSet(false, true)) {
-                                                    previewView.post { onResult(decoded) }
+                                                if (!decoded.isNullOrBlank() && !disposed.get() && scanned.compareAndSet(false, true)) {
+                                                    previewView.post {
+                                                        if (!disposed.get()) onResult(decoded)
+                                                    }
                                                 }
                                             } catch (_: Throwable) {
                                                 // Frame had no QR code
@@ -152,12 +223,17 @@ fun QrScannerDialog(
                                             }
                                         }
                                         provider.unbindAll()
-                                        provider.bindToLifecycle(
-                                            lifecycleOwner,
-                                            CameraSelector.DEFAULT_BACK_CAMERA,
-                                            preview,
-                                            analysis,
-                                        )
+                                        if (!disposed.get()) {
+                                            provider.bindToLifecycle(
+                                                lifecycleOwner,
+                                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                                preview,
+                                                analysis,
+                                            )
+                                        }
+                                        if (disposed.get()) {
+                                            provider.unbindAll()
+                                        }
                                     }
                                 }, ContextCompat.getMainExecutor(ctx))
                                 previewView

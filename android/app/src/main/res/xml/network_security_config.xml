@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Strictly enforce HTTPS for fuss-cam.us; allow cleartext for local LAN RTSP/NVR endpoints -->
-    <base-config cleartextTrafficPermitted="true">
+    <!-- Strictly enforce HTTPS globally; ExoPlayer raw RTSP sockets do not require HTTP cleartext -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

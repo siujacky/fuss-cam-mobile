@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
+import us.fusscam.app.data.ApiException
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.FussCamApi
 import us.fusscam.app.data.LiveWatcher
@@ -127,6 +128,16 @@ private fun FussCamRootApp(
         scope.launch { snackbar.showSnackbar(msg) }
     }
 
+    fun handleUnauthorized() {
+        store.clearSession()
+        profile = null
+        cameras = emptyList()
+        watchers = emptyList()
+        activeWallSources = null
+        tab = 0
+        toast("Session expired — please sign in again")
+    }
+
     fun refreshCloud() {
         if (store.token.isBlank()) return
         scope.launch {
@@ -135,7 +146,14 @@ private fun FussCamRootApp(
                 val me = api.getMe()
                 val cams = api.listCameras()
                 val watch = if (cams.any { it.role == "owner" }) {
-                    runCatching { api.listWatchers() }.getOrDefault(emptyList())
+                    try {
+                        api.listWatchers()
+                    } catch (e: ApiException) {
+                        if (e.statusCode == 401) throw e
+                        emptyList()
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
                 } else emptyList()
                 Triple(me, cams, watch)
             }.onSuccess { (me, cams, watch) ->
@@ -143,9 +161,8 @@ private fun FussCamRootApp(
                 cameras = cams
                 watchers = watch
             }.onFailure { err ->
-                if (err.message?.contains("401") == true) {
-                    store.clearSession()
-                    profile = null
+                if (err is ApiException && err.statusCode == 401) {
+                    handleUnauthorized()
                 }
             }
             loadingCams = false
@@ -161,12 +178,12 @@ private fun FussCamRootApp(
     SideEffect {
         val window = (view.context as? ComponentActivity)?.window ?: return@SideEffect
         val ctrl = WindowCompat.getInsetsController(window, view)
-        val lightBars = !isDark && wallSources == null
+        val lightBars = !isDark && (wallSources == null || wallSources.isEmpty())
         ctrl.isAppearanceLightStatusBars = lightBars
         ctrl.isAppearanceLightNavigationBars = lightBars
     }
 
-    if (wallSources != null) {
+    if (wallSources != null && wallSources.isNotEmpty()) {
         WallPlayerScreen(
             api = api,
             sources = wallSources,
@@ -174,6 +191,7 @@ private fun FussCamRootApp(
             initialAspect = store.aspectMode,
             onAspectChanged = { store.aspectMode = it },
             onLayoutChanged = { store.wallLayout = it },
+            onUnauthorized = ::handleUnauthorized,
             onExit = { activeWallSources = null },
         )
         return
@@ -243,7 +261,11 @@ private fun FussCamRootApp(
                                 store.saveLanProfiles(it)
                             },
                             onLaunchWall = { list ->
-                                activeWallSources = list.map { WallSource.LocalRtsp(it) }
+                                if (list.isEmpty()) {
+                                    toast("Add at least one LAN RTSP camera first")
+                                } else {
+                                    activeWallSources = list.map { WallSource.LocalRtsp(it) }
+                                }
                             },
                             onBackToSignIn = { offlineLanMode = false },
                         )
@@ -272,8 +294,14 @@ private fun FussCamRootApp(
                                 activeWallSources = listOf(WallSource.CloudWebRtc(cam))
                             },
                             onWatchAllWall = {
-                                activeWallSources = cameras.filter { it.supportsWebRtc }.map { WallSource.CloudWebRtc(it) }
+                                val eligible = cameras.filter { it.supportsWebRtc }
+                                if (eligible.isEmpty()) {
+                                    toast("No WebRTC cameras available")
+                                } else {
+                                    activeWallSources = eligible.map { WallSource.CloudWebRtc(it) }
+                                }
                             },
+                            onUnauthorized = ::handleUnauthorized,
                             onMessage = ::toast,
                         )
                     }
@@ -285,7 +313,11 @@ private fun FussCamRootApp(
                                 store.saveLanProfiles(it)
                             },
                             onLaunchWall = { list ->
-                                activeWallSources = list.map { WallSource.LocalRtsp(it) }
+                                if (list.isEmpty()) {
+                                    toast("Add at least one LAN RTSP camera first")
+                                } else {
+                                    activeWallSources = list.map { WallSource.LocalRtsp(it) }
+                                }
                             },
                         )
                     }
@@ -293,6 +325,7 @@ private fun FussCamRootApp(
                         ShareScreen(
                             api = api,
                             ownedCameras = cameras.filter { it.role == "owner" },
+                            onUnauthorized = ::handleUnauthorized,
                             onMessage = ::toast,
                         )
                     }

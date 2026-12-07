@@ -1,8 +1,12 @@
 package us.fusscam.app.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
+import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +56,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,21 +71,35 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import us.fusscam.app.R
+import us.fusscam.app.data.AnubisPowSolver
+import us.fusscam.app.data.ApiException
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.FussCamApi
 import us.fusscam.app.data.LanRtspProfile
 import us.fusscam.app.data.LiveWatcher
+import us.fusscam.app.data.RecProtocol
+import us.fusscam.app.data.RecWindow
 import us.fusscam.app.data.RtspTransport
 import us.fusscam.app.data.SessionStore
 import us.fusscam.app.data.ShareCreateResult
+import us.fusscam.app.data.ShareDuration
 import us.fusscam.app.data.ShareItem
+import us.fusscam.app.data.ShareScope
 import us.fusscam.app.data.UserProfile
 import us.fusscam.app.data.WallStateLogic
+import java.util.Locale
+
+private const val FORM_TOKEN_MAX_AGE_MS = 12 * 60 * 1000L
+private const val MIN_FORM_ELAPSED_MS = 2600L
 
 @Composable
 fun SignInScreen(
@@ -93,6 +114,91 @@ fun SignInScreen(
     var busy by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var formToken by remember { mutableStateOf<String?>(null) }
+    var formTokenIssuedAtMs by remember { mutableLongStateOf(0L) }
+    var resendCooldownSec by remember { mutableIntStateOf(0) }
+
+    suspend fun ensureFormToken(forceRefresh: Boolean = false): Pair<String, Long> {
+        val existing = formToken
+        val age = SystemClock.elapsedRealtime() - formTokenIssuedAtMs
+        if (!forceRefresh && !existing.isNullOrBlank() && formTokenIssuedAtMs > 0L && age < FORM_TOKEN_MAX_AGE_MS) {
+            return existing to formTokenIssuedAtMs
+        }
+        val fresh = api.fetchFormToken()
+        val now = SystemClock.elapsedRealtime()
+        formToken = fresh
+        formTokenIssuedAtMs = now
+        return fresh to now
+    }
+
+    fun prefetchFormTokenAsync() {
+        scope.launch {
+            runCatching { ensureFormToken(forceRefresh = true) }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { ensureFormToken(forceRefresh = true) }
+    }
+
+    LaunchedEffect(resendCooldownSec) {
+        if (resendCooldownSec > 0) {
+            delay(1000L)
+            resendCooldownSec = (resendCooldownSec - 1).coerceAtLeast(0)
+        }
+    }
+
+    fun sendOtpFlow() {
+        if (busy) return
+        scope.launch {
+            busy = true
+            errorText = null
+            statusText = "Preparing security verification…"
+            var tokenConsumed = false
+            runCatching {
+                val (token, issuedAt) = ensureFormToken(forceRefresh = false)
+                val fp = api.getOrCreateDeviceFp()
+                statusText = "Checking Anubis Shield gate…"
+                val gate = api.emailOtpGate(fp)
+                statusText = if (gate.spikeActive) {
+                    "High traffic — solving stronger Anubis Shield PoW…"
+                } else {
+                    "Solving Anubis Shield PoW…"
+                }
+                val nonce = AnubisPowSolver.solve(gate.challenge, gate.difficulty)
+                val elapsed = SystemClock.elapsedRealtime() - issuedAt
+                if (elapsed < MIN_FORM_ELAPSED_MS) {
+                    statusText = "Finalizing security check…"
+                    delay(MIN_FORM_ELAPSED_MS - elapsed)
+                }
+                val finalElapsed = (SystemClock.elapsedRealtime() - issuedAt).coerceAtLeast(MIN_FORM_ELAPSED_MS)
+                statusText = "Sending 6-digit code…"
+                // Form token is single-use on the server; clear before submit so it can never be replayed.
+                formToken = null
+                formTokenIssuedAtMs = 0L
+                tokenConsumed = true
+                api.startEmailOtp(
+                    email = email,
+                    powNonce = nonce,
+                    powChallenge = gate.challenge,
+                    formToken = token,
+                    fp = fp,
+                    elapsedMs = finalElapsed,
+                )
+            }.onSuccess { cooldown ->
+                step = "otp"
+                resendCooldownSec = cooldown.coerceAtLeast(15)
+                statusText = "6-digit code sent! Check your email."
+            }.onFailure { err ->
+                statusText = null
+                errorText = err.message ?: "Failed to send OTP"
+            }
+            if (tokenConsumed) {
+                prefetchFormTokenAsync()
+            }
+            busy = false
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -132,20 +238,7 @@ fun SignInScreen(
                     )
                     Button(
                         enabled = !busy && email.contains("@"),
-                        onClick = {
-                            scope.launch {
-                                busy = true
-                                errorText = null
-                                statusText = "Solving Anubis Shield PoW & sending OTP…"
-                                runCatching { api.startEmailOtp(email) }
-                                    .onSuccess {
-                                        step = "otp"
-                                        statusText = "6-digit code sent! Check your email."
-                                    }
-                                    .onFailure { errorText = it.message ?: "Failed to send OTP" }
-                                busy = false
-                            }
-                        },
+                        onClick = { sendOtpFlow() },
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(50),
                     ) {
@@ -171,7 +264,10 @@ fun SignInScreen(
                                 statusText = "Verifying code…"
                                 runCatching { api.verifyEmailOtp(email, otpCode) }
                                     .onSuccess { profile -> onSignedIn(profile) }
-                                    .onFailure { errorText = it.message ?: "Verification failed" }
+                                    .onFailure {
+                                        statusText = null
+                                        errorText = it.message ?: "Verification failed"
+                                    }
                                 busy = false
                             }
                         },
@@ -181,8 +277,29 @@ fun SignInScreen(
                         if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
                         else Text("Verify & Sign In", fontWeight = FontWeight.SemiBold)
                     }
-                    TextButton(onClick = { step = "email"; otpCode = ""; statusText = null }) {
-                        Text("Use a different email")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            enabled = !busy && resendCooldownSec == 0,
+                            onClick = { sendOtpFlow() },
+                        ) {
+                            Text(if (resendCooldownSec > 0) "Resend Code (${resendCooldownSec}s)" else "Resend Code")
+                        }
+                        TextButton(
+                            enabled = !busy,
+                            onClick = {
+                                step = "email"
+                                otpCode = ""
+                                statusText = null
+                                errorText = null
+                                resendCooldownSec = 0
+                            },
+                        ) {
+                            Text("Use a different email")
+                        }
                     }
                 }
 
@@ -215,9 +332,11 @@ fun CamerasScreen(
     onRefresh: () -> Unit,
     onWatchCamera: (CameraItem) -> Unit,
     onWatchAllWall: () -> Unit,
+    onUnauthorized: () -> Unit = {},
     onMessage: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showPairDialog by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
@@ -233,12 +352,15 @@ fun CamerasScreen(
         }
     }
 
-    // Auto-refresh watchers every 10s
-    LaunchedEffect(cameras) {
-        if (cameras.any { it.role == "owner" }) {
-            while (true) {
-                delay(10_000)
-                onRefresh()
+    // Auto-refresh watchers every 10s while app is in STARTED foreground state
+    val hasOwnedCameras = cameras.any { it.role == "owner" }
+    LaunchedEffect(lifecycleOwner, hasOwnedCameras) {
+        if (hasOwnedCameras) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    delay(10_000)
+                    onRefresh()
+                }
             }
         }
     }
@@ -323,15 +445,38 @@ fun CamerasScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(cam.label, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = p.label)
+                                Text(
+                                    text = cam.label,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 17.sp,
+                                    color = p.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
                                 if (cam.isNvr) {
                                     PillBadge("NVR", p.accent)
                                 }
+                                if (!cam.isOwner && cam.canPtz) {
+                                    PillBadge("PTZ", p.accent)
+                                }
+                            }
+                            if (cam.supportsRecordingsDevice) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (cam.canAccessRecordings) {
+                                        PillBadge("Rec: ${cam.recWindow.shortLabel}", p.purple)
+                                    } else {
+                                        PillBadge("Live only", Color(0xFF8E8E93))
+                                    }
+                                }
                             }
                             Text(
-                                "${if (cam.role == "owner") "Owned" else "Shared (${cam.allowedChannels})"} · ${cam.camId.take(10)}",
+                                "${if (cam.isOwner) "Owned" else "Shared · ${ShareScope.displayLabel(cam.scope)} (${cam.allowedChannels})"} · ${cam.camId.take(10)}",
                                 fontSize = 12.sp,
                                 color = p.secondaryLabel,
                             )
@@ -357,7 +502,10 @@ fun CamerasScreen(
                                     scope.launch {
                                         runCatching { api.unlinkCamera(cam.camId) }
                                             .onSuccess { onMessage("Unlinked ${cam.label}"); onRefresh() }
-                                            .onFailure { onMessage("Unlink failed: ${it.message}") }
+                                            .onFailure { err ->
+                                                if (err is ApiException && err.statusCode == 401) onUnauthorized()
+                                                else onMessage("Unlink failed: ${err.message}")
+                                            }
                                     }
                                 },
                                 colors = ButtonDefaults.textButtonColors(contentColor = p.red),
@@ -419,7 +567,10 @@ fun CamerasScreen(
                                         scope.launch {
                                             runCatching { api.kickViewer(w.camId, w.peerId) }
                                                 .onSuccess { onMessage("Viewer disconnected"); onRefresh() }
-                                                .onFailure { onMessage("Disconnect failed: ${it.message}") }
+                                                .onFailure { err ->
+                                                    if (err is ApiException && err.statusCode == 401) onUnauthorized()
+                                                    else onMessage("Disconnect failed: ${err.message}")
+                                                }
                                         }
                                     },
                                     colors = ButtonDefaults.textButtonColors(contentColor = p.red),
@@ -442,9 +593,13 @@ fun CamerasScreen(
             onResult = { raw ->
                 showQrScanner = false
                 val (kind, code) = WallStateLogic.parseQrCode(raw)
-                isShareMode = kind == "share"
-                pairCode = code
-                showPairDialog = true
+                if (code.isBlank()) {
+                    onMessage("Unsupported or invalid Fuss-Cam QR code")
+                } else {
+                    isShareMode = kind == "share"
+                    pairCode = code
+                    showPairDialog = true
+                }
             },
         )
     }
@@ -487,8 +642,13 @@ fun CamerasScreen(
                                 showPairDialog = false
                                 onMessage(if (isShareMode) "Shared camera added!" else "Device linked!")
                                 onRefresh()
-                            }.onFailure {
-                                onMessage("Failed: ${it.message}")
+                            }.onFailure { err ->
+                                if (err is ApiException && err.statusCode == 401) {
+                                    showPairDialog = false
+                                    onUnauthorized()
+                                } else {
+                                    onMessage("Failed: ${err.message}")
+                                }
                             }
                         }
                     },
@@ -592,9 +752,19 @@ fun LanRtspScreen(
                                 Text(prof.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = pal.label)
                                 PillBadge(prof.transport.label, pal.accent)
                             }
-                            Text(prof.subUrl, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = pal.secondaryLabel)
+                            Text(
+                                WallStateLogic.maskRtspPassword(prof.subUrl),
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = pal.secondaryLabel,
+                            )
                             if (prof.mainUrl.isNotBlank()) {
-                                Text("HD: ${prof.mainUrl}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = pal.green)
+                                Text(
+                                    "HD: ${WallStateLogic.maskRtspPassword(prof.mainUrl)}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = pal.green,
+                                )
                             }
                         }
                         IconButton(onClick = { onLaunchWall(listOf(prof)) }) {
@@ -644,8 +814,10 @@ fun LanRtspScreen(
                 }
             },
             confirmButton = {
+                val subValid = WallStateLogic.isValidRtspUrl(subUrl)
+                val mainValid = WallStateLogic.isValidRtspUrl(mainUrl, allowEmpty = true)
                 Button(
-                    enabled = name.isNotBlank() && subUrl.startsWith("rtsp://"),
+                    enabled = name.isNotBlank() && subValid && mainValid,
                     onClick = {
                         onSaveProfiles(
                             profiles + LanRtspProfile(
@@ -670,6 +842,7 @@ fun LanRtspScreen(
 fun ShareScreen(
     api: FussCamApi,
     ownedCameras: List<CameraItem>,
+    onUnauthorized: () -> Unit = {},
     onMessage: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -677,7 +850,9 @@ fun ShareScreen(
     var selectedCam by remember(ownedCameras) { mutableStateOf(ownedCameras.firstOrNull()) }
     var friendEmail by remember { mutableStateOf("") }
     var allowedChannels by remember { mutableStateOf("") }
-    var allowAudio by remember { mutableStateOf(true) }
+    var selectedScope by remember { mutableStateOf(ShareScope.VIEW_AUDIO) }
+    var selectedDuration by remember { mutableStateOf(ShareDuration.FOREVER) }
+    var selectedRecWindow by remember { mutableStateOf(RecWindow.NONE) }
     var allowVip by remember { mutableStateOf(false) }
     var created by remember { mutableStateOf<ShareCreateResult?>(null) }
     var shares by remember { mutableStateOf<List<ShareItem>>(emptyList()) }
@@ -685,11 +860,20 @@ fun ShareScreen(
     fun reloadShares() {
         val cam = selectedCam ?: return
         scope.launch {
-            runCatching { api.listShares(cam.camId) }.onSuccess { shares = it }
+            runCatching { api.listShares(cam.camId) }
+                .onSuccess { shares = it }
+                .onFailure { err ->
+                    if (err is ApiException && err.statusCode == 401) onUnauthorized()
+                }
         }
     }
 
-    LaunchedEffect(selectedCam) { reloadShares() }
+    LaunchedEffect(selectedCam) {
+        if (selectedCam?.supportsRecordingsDevice != true) {
+            selectedRecWindow = RecWindow.NONE
+        }
+        reloadShares()
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -710,8 +894,8 @@ fun ShareScreen(
             item {
                 val p = LocalApplePalette.current
                 AppleCard {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (cam in ownedCameras) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ownedCameras, key = { it.camId }) { cam ->
                             FilterChip(
                                 selected = selectedCam?.camId == cam.camId,
                                 onClick = { selectedCam = cam },
@@ -731,16 +915,141 @@ fun ShareScreen(
                         OutlinedTextField(
                             value = allowedChannels,
                             onValueChange = { allowedChannels = it },
-                            label = { Text("Allowed NVR Channels (blank = all, e.g. cam1_sub)") },
+                            label = { Text("Allowed NVR Channels (blank = all, e.g. cam1)") },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Include Audio", color = p.label)
-                        Switch(checked = allowAudio, onCheckedChange = { allowAudio = it })
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Access Scope", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.secondaryLabel)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = selectedScope == ShareScope.VIEW,
+                                onClick = { selectedScope = ShareScope.VIEW },
+                                label = { Text(ShareScope.VIEW.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilterChip(
+                                selected = selectedScope == ShareScope.VIEW_AUDIO,
+                                onClick = { selectedScope = ShareScope.VIEW_AUDIO },
+                                label = { Text(ShareScope.VIEW_AUDIO.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = selectedScope == ShareScope.VIEW_PTZ,
+                                onClick = { selectedScope = ShareScope.VIEW_PTZ },
+                                label = { Text(ShareScope.VIEW_PTZ.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilterChip(
+                                selected = selectedScope == ShareScope.VIEW_AUDIO_PTZ,
+                                onClick = { selectedScope = ShareScope.VIEW_AUDIO_PTZ },
+                                label = { Text(ShareScope.VIEW_AUDIO_PTZ.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
+
+                    // Access Duration selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Access Duration", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.secondaryLabel)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = selectedDuration == ShareDuration.FOREVER,
+                                onClick = { selectedDuration = ShareDuration.FOREVER },
+                                label = { Text(ShareDuration.FOREVER.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilterChip(
+                                selected = selectedDuration == ShareDuration.HOURS_24,
+                                onClick = { selectedDuration = ShareDuration.HOURS_24 },
+                                label = { Text(ShareDuration.HOURS_24.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = selectedDuration == ShareDuration.DAYS_7,
+                                onClick = { selectedDuration = ShareDuration.DAYS_7 },
+                                label = { Text(ShareDuration.DAYS_7.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilterChip(
+                                selected = selectedDuration == ShareDuration.DAYS_30,
+                                onClick = { selectedDuration = ShareDuration.DAYS_30 },
+                                label = { Text(ShareDuration.DAYS_30.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    // Recording History Access selector (for NVR / rec-capable devices)
+                    if (selectedCam?.supportsRecordingsDevice == true) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Recording History Access", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.secondaryLabel)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = selectedRecWindow == RecWindow.NONE,
+                                    onClick = { selectedRecWindow = RecWindow.NONE },
+                                    label = { Text(RecWindow.NONE.shortLabel, maxLines = 1) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                FilterChip(
+                                    selected = selectedRecWindow == RecWindow.HOURS_24,
+                                    onClick = { selectedRecWindow = RecWindow.HOURS_24 },
+                                    label = { Text(RecWindow.HOURS_24.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                FilterChip(
+                                    selected = selectedRecWindow == RecWindow.DAYS_7,
+                                    onClick = { selectedRecWindow = RecWindow.DAYS_7 },
+                                    label = { Text(RecWindow.DAYS_7.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = selectedRecWindow == RecWindow.DAYS_30,
+                                    onClick = { selectedRecWindow = RecWindow.DAYS_30 },
+                                    label = { Text(RecWindow.DAYS_30.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                FilterChip(
+                                    selected = selectedRecWindow == RecWindow.ALL,
+                                    onClick = { selectedRecWindow = RecWindow.ALL },
+                                    label = { Text(RecWindow.ALL.shortLabel, maxLines = 1) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Text(
+                                text = "Selected: ${selectedRecWindow.label}",
+                                fontSize = 11.sp,
+                                color = p.secondaryLabel,
+                            )
+                        }
+                    }
+
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("Allow My VIP Quota", color = p.label)
                         Switch(checked = allowVip, onCheckedChange = { allowVip = it })
@@ -753,10 +1062,11 @@ fun ShareScreen(
                                     api.createShare(
                                         camId = cam.camId,
                                         friendEmail = friendEmail.ifBlank { null },
-                                        scope = if (allowAudio) "view_audio" else "view",
+                                        scope = selectedScope.wireValue,
                                         allowedChannels = allowedChannels.ifBlank { null },
-                                        expiresHours = 24,
+                                        expiresHours = selectedDuration.expiresInHours,
                                         allowOwnerVip = allowVip,
+                                        recWindow = if (cam.supportsRecordingsDevice) selectedRecWindow else RecWindow.NONE,
                                     )
                                 }.onSuccess { res ->
                                     created = res
@@ -764,8 +1074,9 @@ fun ShareScreen(
                                     allowedChannels = ""
                                     reloadShares()
                                     onMessage(if (res.delivered) "Share invite emailed!" else "Invite link created!")
-                                }.onFailure {
-                                    onMessage("Share failed: ${it.message}")
+                                }.onFailure { err ->
+                                    if (err is ApiException && err.statusCode == 401) onUnauthorized()
+                                    else onMessage("Share failed: ${err.message}")
                                 }
                             }
                         },
@@ -783,7 +1094,13 @@ fun ShareScreen(
                                 Text(res.inviteUrl, fontSize = 12.sp, color = p.secondaryLabel)
                                 TextButton(onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Invite", res.inviteUrl))
+                                    val clip = ClipData.newPlainText("Invite", res.inviteUrl)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        clip.description.extras = PersistableBundle().apply {
+                                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                        }
+                                    }
+                                    cm.setPrimaryClip(clip)
                                     onMessage("Invite link copied")
                                 }) { Text("Copy Invite Link") }
                             }
@@ -799,14 +1116,34 @@ fun ShareScreen(
                 val p = LocalApplePalette.current
                 AppleCard {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(
                                 text = s.claimedHint.ifBlank { s.recipientHint.ifBlank { s.recipientPrefix } },
                                 fontWeight = FontWeight.SemiBold,
                                 color = p.label,
                             )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                PillBadge(
+                                    text = ShareScope.displayLabel(s.scope),
+                                    color = if (ShareScope.allowsPtz(s.scope)) p.accent else Color(0xFF8E8E93),
+                                )
+                                if (s.allowRecordings && s.recWindow != RecWindow.NONE) {
+                                    PillBadge(
+                                        text = "Rec: ${s.recWindow.shortLabel}",
+                                        color = p.purple,
+                                    )
+                                } else {
+                                    PillBadge(
+                                        text = "Live only",
+                                        color = Color(0xFF8E8E93),
+                                    )
+                                }
+                            }
                             Text(
-                                text = "Ch: ${s.allowedChannels} · ${if (s.claimed) "Active" else "Pending"}",
+                                text = "Ch: ${s.allowedChannels} · ${if (s.claimed) "Active" else "Pending"} · ${RecProtocol.formatExpirySummary(s.expiresAtMs)}",
                                 fontSize = 12.sp,
                                 color = p.secondaryLabel,
                             )
@@ -817,6 +1154,10 @@ fun ShareScreen(
                                 scope.launch {
                                     runCatching { api.revokeShare(cam.camId, s.shareId) }
                                         .onSuccess { onMessage("Share revoked"); reloadShares() }
+                                        .onFailure { err ->
+                                            if (err is ApiException && err.statusCode == 401) onUnauthorized()
+                                            else onMessage("Revoke failed: ${err.message}")
+                                        }
                                 }
                             },
                             colors = ButtonDefaults.textButtonColors(contentColor = p.red),
@@ -873,7 +1214,7 @@ fun AccountScreen(
                 val pct = (usedMin / profile.dailyMinutesLimit.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
                 PillBadge("Hand-Picked VIP · ${remMin}m left today", p.purple)
                 LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
-                Text("${String.format("%.1f", usedMin)} / ${profile.dailyMinutesLimit} min used today", fontSize = 12.sp, color = p.secondaryLabel)
+                Text("${String.format(Locale.US, "%.1f", usedMin)} / ${profile.dailyMinutesLimit} min used today", fontSize = 12.sp, color = p.secondaryLabel)
             } else {
                 PillBadge("Standard Direct P2P (STUN)", p.green)
             }

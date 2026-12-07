@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Isolated per-tile MobileVLCKit RTSP player for direct LAN viewing (TCP/UDP, hardware VideoToolbox).
 /// Implements bounded backoff reconnect, independent per-tile error handling, muted-by-default audio,
-/// and Fit vs Fill aspect control without stretching video.
+/// non-blocking background stop, strict rtsp(s):// validation, and Fit vs Fill aspect control.
 final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var status: String = "Connecting…"
     @Published var playing: Bool = false
@@ -12,11 +12,14 @@ final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDel
 
     private let profile: LanRtspProfile
     private let player = VLCMediaPlayer()
+    private let vlcQueue = DispatchQueue(label: "us.fusscam.vlc.control")
     private var retryAttempt = 0
     private var retryWork: DispatchWorkItem?
     private var currentHd: Bool
     private var muted: Bool
     private var stopped = false
+    private var lastAspectMode: AspectMode = .fit
+    private var lastContainerSize: CGSize = .zero
 
     init(profile: LanRtspProfile, preferHd: Bool, initialMuted: Bool) {
         self.profile = profile
@@ -26,8 +29,21 @@ final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDel
         player.delegate = self
     }
 
+    deinit {
+        retryWork?.cancel()
+        retryWork = nil
+        let p = player
+        let q = vlcQueue
+        p.delegate = nil
+        q.async {
+            p.stop()
+        }
+    }
+
     func attachDrawable(_ view: UIView) {
-        player.drawable = view
+        if player.drawable as AnyObject !== view {
+            player.drawable = view
+        }
     }
 
     func setMuted(_ isMuted: Bool) {
@@ -36,14 +52,19 @@ final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDel
     }
 
     func updateAspect(_ mode: AspectMode, containerSize: CGSize) {
+        lastAspectMode = mode
+        if containerSize.width > 0 && containerSize.height > 0 {
+            lastContainerSize = containerSize
+        }
         if mode == .fit {
             player.scaleFactor = 0
             return
         }
         let vSize = player.videoSize
-        if vSize.width > 0 && vSize.height > 0 && containerSize.width > 0 && containerSize.height > 0 {
-            let scaleX = containerSize.width / vSize.width
-            let scaleY = containerSize.height / vSize.height
+        let size = lastContainerSize
+        if vSize.width > 0 && vSize.height > 0 && size.width > 0 && size.height > 0 {
+            let scaleX = size.width / vSize.width
+            let scaleY = size.height / vSize.height
             let fillScale = max(scaleX, scaleY)
             player.scaleFactor = Float(fillScale * UIScreen.main.scale)
         } else {
@@ -52,14 +73,18 @@ final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDel
     }
 
     func start(preferHd: Bool? = nil) {
-        guard !stopped else { return }
+        stopped = false
         if let hd = preferHd { currentHd = hd }
         retryWork?.cancel()
+        retryWork = nil
+        player.delegate = self
+
         let urlStr = profile.url(preferHd: currentHd)
-        guard let url = URL(string: urlStr) else {
+        guard WallStateLogic.isValidRtspUrl(urlStr), let url = URL(string: urlStr) else {
             DispatchQueue.main.async {
                 self.status = "Invalid RTSP URL"
                 self.playing = false
+                self.errorMessage = "URL must start with rtsp:// or rtsps://"
             }
             return
         }
@@ -68,22 +93,49 @@ final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDel
             self.playing = false
             self.errorMessage = nil
         }
-        let media = VLCMedia(url: url)
-        media.addOption(profile.transport == .tcp ? "--rtsp-tcp" : "--no-rtsp-tcp")
-        media.addOption("--network-caching=300")
-        media.addOption("--clock-jitter=0")
-        player.media = media
-        player.audio?.isMuted = muted
-        player.play()
+        let transport = profile.transport
+        let isMuted = muted
+        let p = player
+        vlcQueue.async { [weak self] in
+            guard let self = self, !self.stopped else { return }
+            let media = VLCMedia(url: url)
+            media.addOption(transport == .tcp ? "--rtsp-tcp" : "--no-rtsp-tcp")
+            media.addOption("--network-caching=300")
+            media.addOption("--clock-jitter=0")
+            p.media = media
+            p.audio?.isMuted = isMuted
+            p.play()
+        }
+    }
+
+    func pause() {
+        stopped = true
+        retryWork?.cancel()
+        retryWork = nil
+        let p = player
+        vlcQueue.async {
+            p.stop()
+        }
+        DispatchQueue.main.async {
+            self.status = "Paused"
+            self.playing = false
+        }
     }
 
     func stop() {
         stopped = true
         retryWork?.cancel()
         retryWork = nil
-        player.delegate = nil
-        player.stop()
-        player.drawable = nil
+        let p = player
+        p.delegate = nil
+        vlcQueue.async { [weak self] in
+            p.stop()
+            DispatchQueue.main.async {
+                if self == nil || self?.stopped == true {
+                    p.drawable = nil
+                }
+            }
+        }
     }
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
@@ -99,6 +151,9 @@ final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDel
                 let sz = self.player.videoSize
                 if sz.width > 0 && sz.height > 0 {
                     self.resolution = "\(Int(sz.width))×\(Int(sz.height))"
+                    if self.lastAspectMode == .fill {
+                        self.updateAspect(.fill, containerSize: self.lastContainerSize)
+                    }
                 }
             case .buffering, .opening:
                 self.status = "Buffering…"
@@ -117,9 +172,11 @@ final class VLCRtspTileController: NSObject, ObservableObject, VLCMediaPlayerDel
         retryAttempt += 1
         status = "Retrying (\(Int(wait))s)…"
         playing = false
+        errorMessage = "Stream disconnected — retrying…"
         retryWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.start()
+            guard let self = self, !self.stopped else { return }
+            self.start()
         }
         retryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
@@ -139,6 +196,7 @@ struct VLCRtspVideoView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        controller.attachDrawable(uiView)
         controller.updateAspect(aspectMode, containerSize: uiView.bounds.size)
     }
 }

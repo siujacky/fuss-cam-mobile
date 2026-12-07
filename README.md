@@ -8,6 +8,7 @@ Native, ad-free, zero-PII **Android** (Kotlin + Jetpack Compose) and **iOS** (Sw
   - Direct P2P WebRTC (STUN by default, zero video relay) + automatic hand-picked **VIP TURN** fallback.
   - Dynamic NVR channel picker (`cam1_sub` 720p ↔ `cam1` 3K HD) discovered live from your OpenWrt/MediaMTX NVR.
   - QR code & 8-char OTP pairing, Friend Shares with optional per-channel allowlists, and **Live Viewers ("Who's Watching What")** with 1-click viewer disconnect.
+  - **Unified Device Controls (`UDCP v1`) & Live Events:** Automatically adapts controls per connected camera, doorbell, 4G lightbulb, or NVR channel (`device_caps` / `device_ctrl` / `device_state` / `cam_event`) — rendering **Ring Chime**, **Floodlight**, **Siren**, **IR Night Mode**, **AI Person Detect**, **Speak IP**, **BLE Setup**, **Battery % / 4G LTE / Wi-Fi RSSI telemetry**, **Reboot**, and live event banners in `DeviceControlsBar` (Android Jetpack Compose) and `DeviceControlsBarView` (iOS SwiftUI).
 - **Local LAN Direct RTSP Wall** (inspired by clean multi-camera wall UX lessons):
   - Native hardware-decoded RTSP (Android: AndroidX Media3 ExoPlayer RTSP; iOS: VideoLAN `MobileVLCKit`) with selectable TCP/UDP transport.
   - `1×1`, `2×2`, `3×3`, `4×4` wall grids using substreams in multi-tile view and upgrading to HD on focus.

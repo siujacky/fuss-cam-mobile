@@ -1,4 +1,8 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private let formTokenMaxAgeSec: TimeInterval = 12 * 60
+private let minFormElapsedSec: TimeInterval = 2.6
 
 struct SignInView: View {
     let api: FussCamAPI
@@ -13,6 +17,10 @@ struct SignInView: View {
     @State private var busy = false
     @State private var statusText: String?
     @State private var errorText: String?
+    @State private var formToken: String?
+    @State private var formTokenIssuedAt: Date?
+    @State private var resendCooldownSec: Int = 0
+    @State private var cooldownTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -112,12 +120,26 @@ struct SignInView: View {
                             .clipShape(Capsule())
                             .disabled(busy || otpCode.trimmingCharacters(in: .whitespaces).count != 6)
 
-                            Button("Use a different email") {
-                                step = "email"
-                                otpCode = ""
-                                statusText = nil
+                            HStack {
+                                Button(resendCooldownSec > 0 ? "Resend Code (\(resendCooldownSec)s)" : "Resend Code") {
+                                    sendOtp()
+                                }
+                                .font(.footnote.weight(.medium))
+                                .disabled(busy || resendCooldownSec > 0)
+
+                                Spacer()
+
+                                Button("Use a different email") {
+                                    step = "email"
+                                    otpCode = ""
+                                    statusText = nil
+                                    errorText = nil
+                                    resendCooldownSec = 0
+                                    cooldownTask?.cancel()
+                                }
+                                .font(.footnote)
+                                .disabled(busy)
                             }
-                            .font(.footnote)
                         }
 
                         if let st = statusText {
@@ -151,19 +173,105 @@ struct SignInView: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .onAppear {
+            prefetchFormToken()
+        }
+        .onDisappear {
+            cooldownTask?.cancel()
+        }
+    }
+
+    private func prefetchFormToken() {
+        Task {
+            if let fresh = try? await api.fetchFormToken() {
+                await MainActor.run {
+                    formToken = fresh
+                    formTokenIssuedAt = Date()
+                }
+            }
+        }
+    }
+
+    private func startCooldownCountdown(_ seconds: Int) {
+        cooldownTask?.cancel()
+        resendCooldownSec = max(15, seconds)
+        cooldownTask = Task {
+            while !Task.isCancelled {
+                let remaining = await MainActor.run { resendCooldownSec }
+                if remaining <= 0 { break }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { break }
+                await MainActor.run {
+                    if resendCooldownSec > 0 { resendCooldownSec -= 1 }
+                }
+            }
+        }
+    }
+
+    private func ensureFormToken() async throws -> (String, Date) {
+        let cached = await MainActor.run { (formToken, formTokenIssuedAt) }
+        if let t = cached.0, !t.isEmpty,
+           let ts = cached.1,
+           Date().timeIntervalSince(ts) < formTokenMaxAgeSec {
+            return (t, ts)
+        }
+        let fresh = try await api.fetchFormToken()
+        let now = Date()
+        await MainActor.run {
+            formToken = fresh
+            formTokenIssuedAt = now
+        }
+        return (fresh, now)
     }
 
     private func sendOtp() {
+        guard !busy else { return }
         busy = true
         errorText = nil
-        statusText = "Solving Anubis Shield PoW & sending OTP…"
+        statusText = "Preparing security verification…"
         Task {
+            var tokenConsumed = false
             do {
-                _ = try await api.startEmailOtp(email: email)
+                let (token, issuedAt) = try await ensureFormToken()
+
+                let fp = api.deviceFingerprint
+                await MainActor.run { statusText = "Checking Anubis Shield gate…" }
+                let gate = try await api.emailOtpGate(fp: fp)
+                await MainActor.run {
+                    statusText = gate.spikeActive
+                        ? "High traffic — solving stronger Anubis Shield PoW…"
+                        : "Solving Anubis Shield PoW…"
+                }
+                let nonce = try await AnubisPowSolver.solve(challenge: gate.challenge, difficulty: gate.difficulty)
+
+                let elapsedSec = Date().timeIntervalSince(issuedAt)
+                if elapsedSec < minFormElapsedSec {
+                    await MainActor.run { statusText = "Finalizing security check…" }
+                    let waitSec = minFormElapsedSec - elapsedSec
+                    try await Task.sleep(nanoseconds: UInt64(waitSec * 1_000_000_000))
+                }
+                let finalElapsedMs = max(2600, Int(Date().timeIntervalSince(issuedAt) * 1000.0))
+
+                await MainActor.run {
+                    statusText = "Sending 6-digit code…"
+                    formToken = nil
+                    formTokenIssuedAt = nil
+                }
+                tokenConsumed = true
+
+                let cooldown = try await api.startEmailOtp(
+                    email: email,
+                    powNonce: nonce,
+                    powChallenge: gate.challenge,
+                    formToken: token,
+                    fp: fp,
+                    elapsedMs: finalElapsedMs
+                )
                 await MainActor.run {
                     step = "otp"
                     statusText = "6-digit code sent! Check your email."
                     busy = false
+                    startCooldownCountdown(cooldown)
                 }
             } catch {
                 await MainActor.run {
@@ -172,10 +280,14 @@ struct SignInView: View {
                     busy = false
                 }
             }
+            if tokenConsumed {
+                prefetchFormToken()
+            }
         }
     }
 
     private func verifyOtp() {
+        guard !busy else { return }
         busy = true
         errorText = nil
         statusText = "Verifying code…"
@@ -206,13 +318,17 @@ struct CamerasTabView: View {
     let onRefresh: () -> Void
     let onWatch: (CameraItem) -> Void
     let onWatchAll: () -> Void
+    let onUnauthorized: () -> Void
     let onBanner: (String) -> Void
 
     @State private var showPairSheet = false
     @State private var showScanner = false
+    @State private var pendingScannedRaw: String?
     @State private var isShareMode = false
     @State private var codeInput = ""
     @State private var labelInput = ""
+    @State private var cameraPendingUnlink: CameraItem?
+    @State private var watcherPendingKick: LiveWatcher?
 
     var body: some View {
         NavigationView {
@@ -247,12 +363,42 @@ struct CamerasTabView: View {
                                             .foregroundColor(.blue)
                                             .cornerRadius(6)
                                     }
+                                    if !cam.isOwner && cam.canPtz {
+                                        Text("PTZ")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.blue.opacity(0.18))
+                                            .foregroundColor(.blue)
+                                            .cornerRadius(6)
+                                    }
                                     Spacer()
                                     Text(cam.online ? "Live" : "Standby")
                                         .font(.caption.bold())
                                         .foregroundColor(cam.online ? .green : .secondary)
                                 }
-                                Text("\(cam.role == "owner" ? "Owned" : "Shared (\(cam.allowedChannels))") · \(cam.camId.prefix(10))")
+                                if cam.supportsRecordingsDevice {
+                                    HStack(spacing: 6) {
+                                        if cam.canAccessRecordings {
+                                            Text("Rec: \(cam.recWindow.shortLabel)")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Color.purple.opacity(0.18))
+                                                .foregroundColor(.purple)
+                                                .clipShape(Capsule())
+                                        } else {
+                                            Text("Live only")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Color.secondary.opacity(0.15))
+                                                .foregroundColor(.secondary)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                }
+                                Text("\(cam.isOwner ? "Owned" : "Shared · \(ShareScope.displayLabel(cam.scope)) (\(cam.allowedChannels))") · \(cam.camId.prefix(10))")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                 HStack {
@@ -265,11 +411,7 @@ struct CamerasTabView: View {
                                     if cam.role == "owner" {
                                         Spacer()
                                         Button("Unlink", role: .destructive) {
-                                            Task {
-                                                try? await api.unlinkCamera(camId: cam.camId)
-                                                onBanner("Unlinked \(cam.label)")
-                                                onRefresh()
-                                            }
+                                            cameraPendingUnlink = cam
                                         }
                                         .font(.footnote)
                                     }
@@ -298,11 +440,7 @@ struct CamerasTabView: View {
                                     }
                                     Spacer()
                                     Button("Disconnect", role: .destructive) {
-                                        Task {
-                                            try? await api.kickViewer(camId: w.camId, peerId: w.peerId)
-                                            onBanner("Viewer disconnected")
-                                            onRefresh()
-                                        }
+                                        watcherPendingKick = w
                                     }
                                     .font(.caption.bold())
                                 }
@@ -328,12 +466,76 @@ struct CamerasTabView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showScanner) {
+            .confirmationDialog(
+                "Unlink Camera?",
+                isPresented: Binding(
+                    get: { cameraPendingUnlink != nil },
+                    set: { if !$0 { cameraPendingUnlink = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: cameraPendingUnlink
+            ) { cam in
+                Button("Unlink \(cam.label)", role: .destructive) {
+                    Task {
+                        do {
+                            try await api.unlinkCamera(camId: cam.camId)
+                            onBanner("Unlinked \(cam.label)")
+                            onRefresh()
+                        } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+                            onUnauthorized()
+                        } catch {
+                            onBanner("Unlink failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { cam in
+                Text("This removes \(cam.label) and revokes active viewer access.")
+            }
+            .confirmationDialog(
+                "Disconnect Viewer?",
+                isPresented: Binding(
+                    get: { watcherPendingKick != nil },
+                    set: { if !$0 { watcherPendingKick = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: watcherPendingKick
+            ) { watcher in
+                Button("Disconnect", role: .destructive) {
+                    Task {
+                        do {
+                            try await api.kickViewer(camId: watcher.camId, peerId: watcher.peerId)
+                            onBanner("Viewer disconnected")
+                            onRefresh()
+                        } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+                            onUnauthorized()
+                        } catch {
+                            onBanner("Disconnect failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { watcher in
+                Text("Disconnect active viewer from \(watcher.camLabel)?")
+            }
+            .sheet(
+                isPresented: $showScanner,
+                onDismiss: {
+                    if let raw = pendingScannedRaw {
+                        pendingScannedRaw = nil
+                        let parsed = WallStateLogic.parseQrCode(raw)
+                        if parsed.code.isEmpty {
+                            onBanner("Unsupported or invalid Fuss-Cam QR code")
+                        } else {
+                            isShareMode = parsed.kind == "share"
+                            codeInput = parsed.code
+                            showPairSheet = true
+                        }
+                    }
+                }
+            ) {
                 QRScannerSheet { raw in
-                    let parsed = WallStateLogic.parseQrCode(raw)
-                    isShareMode = parsed.kind == "share"
-                    codeInput = parsed.code
-                    showPairSheet = true
+                    pendingScannedRaw = raw
                 }
             }
             .sheet(isPresented: $showPairSheet) {
@@ -373,6 +575,9 @@ struct CamerasTabView: View {
                                             showPairSheet = false
                                             onRefresh()
                                         }
+                                    } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+                                        await MainActor.run { showPairSheet = false }
+                                        onUnauthorized()
                                     } catch {
                                         onBanner("Failed: \(error.localizedDescription)")
                                     }
@@ -384,16 +589,22 @@ struct CamerasTabView: View {
                 }
                 .navigationViewStyle(.stack)
             }
+            .onAppear {
+                consumePendingDeepLink()
+            }
             .onChange(of: pendingDeepLink?.code) { _ in
-                if let dl = pendingDeepLink {
-                    isShareMode = dl.kind == "share"
-                    codeInput = dl.code
-                    showPairSheet = true
-                    pendingDeepLink = nil
-                }
+                consumePendingDeepLink()
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func consumePendingDeepLink() {
+        guard let dl = pendingDeepLink, !dl.code.isEmpty else { return }
+        isShareMode = dl.kind == "share"
+        codeInput = dl.code
+        showPairSheet = true
+        pendingDeepLink = nil
     }
 }
 
@@ -409,13 +620,19 @@ struct LanRtspTabView: View {
     @State private var mainUrl = ""
     @State private var transport: RtspTransport = .tcp
 
+    private var activeWallProfiles: [LanRtspProfile] {
+        let enabled = profiles.filter { $0.enabledOnWall }
+        return enabled.isEmpty ? profiles : enabled
+    }
+
     var body: some View {
         NavigationView {
             List {
                 if !profiles.isEmpty {
                     Section {
-                        Button(action: { onLaunchWall(profiles) }) {
-                            Label("Launch Multi-Camera Wall (\(profiles.count))", systemImage: "square.grid.2x2")
+                        let toLaunch = activeWallProfiles
+                        Button(action: { onLaunchWall(toLaunch) }) {
+                            Label("Launch Multi-Camera Wall (\(toLaunch.count))", systemImage: "square.grid.2x2")
                                 .font(.headline)
                         }
                     }
@@ -423,7 +640,7 @@ struct LanRtspTabView: View {
 
                 Section(header: Text("Saved Local LAN RTSP Streams")) {
                     if profiles.isEmpty {
-                        Text("Add local MediaMTX or IP camera RTSP URLs (substream for grid wall + optional HD stream on focus). Stored locally on this device only.")
+                        Text("Add local MediaMTX or IP camera RTSP URLs (substream for grid wall + optional HD stream on focus). Stored locally in Keychain on this device only.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     } else {
@@ -440,9 +657,13 @@ struct LanRtspTabView: View {
                                             .foregroundColor(.blue)
                                             .cornerRadius(6)
                                     }
-                                    Text(p.subUrl).font(.caption).foregroundColor(.secondary)
+                                    Text(WallStateLogic.maskRtspPassword(p.subUrl))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
                                     if !p.mainUrl.isEmpty {
-                                        Text("HD: \(p.mainUrl)").font(.caption2).foregroundColor(.green)
+                                        Text("HD: \(WallStateLogic.maskRtspPassword(p.mainUrl))")
+                                            .font(.caption2)
+                                            .foregroundColor(.green)
                                     }
                                 }
                                 Spacer()
@@ -501,11 +722,26 @@ struct LanRtspTabView: View {
                             Button("Cancel") { showAdd = false }
                         }
                         ToolbarItem(placement: .confirmationAction) {
+                            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmedSub = subUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmedMain = mainUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let valid = !trimmedName.isEmpty
+                                && WallStateLogic.isValidRtspUrl(trimmedSub)
+                                && WallStateLogic.isValidRtspUrl(trimmedMain, allowEmpty: true)
                             Button("Save") {
-                                onSave(profiles + [LanRtspProfile(name: name, subUrl: subUrl, mainUrl: mainUrl, transport: transport)])
+                                onSave(
+                                    profiles + [
+                                        LanRtspProfile(
+                                            name: trimmedName,
+                                            subUrl: trimmedSub,
+                                            mainUrl: trimmedMain,
+                                            transport: transport
+                                        )
+                                    ]
+                                )
                                 showAdd = false
                             }
-                            .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || !subUrl.hasPrefix("rtsp://"))
+                            .disabled(!valid)
                         }
                     }
                 }
@@ -519,15 +755,19 @@ struct LanRtspTabView: View {
 struct ShareTabView: View {
     let api: FussCamAPI
     let ownedCameras: [CameraItem]
+    let onUnauthorized: () -> Void
     let onBanner: (String) -> Void
 
     @State private var selectedCamId = ""
     @State private var friendEmail = ""
     @State private var allowedChannels = ""
-    @State private var includeAudio = true
+    @State private var selectedScope: ShareScope = .viewAudio
+    @State private var selectedDuration: ShareDuration = .forever
+    @State private var selectedRecWindow: RecWindow = .none
     @State private var allowOwnerVip = false
     @State private var created: ShareCreateResult?
     @State private var shares: [ShareItem] = []
+    @State private var sharePendingRevoke: ShareItem?
 
     private var selectedCam: CameraItem? {
         ownedCameras.first(where: { $0.camId == selectedCamId }) ?? ownedCameras.first
@@ -551,11 +791,27 @@ struct ShareTabView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         if selectedCam?.isNvr == true {
-                            TextField("Allowed NVR Channels (e.g. cam1_sub)", text: $allowedChannels)
+                            TextField("Allowed NVR Channels (blank = all, e.g. cam1)", text: $allowedChannels)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
-                        Toggle("Include Audio", isOn: $includeAudio)
+                        Picker("Access Scope", selection: $selectedScope) {
+                            ForEach(ShareScope.allCases, id: \.self) { scopeOption in
+                                Text(scopeOption.label).tag(scopeOption)
+                            }
+                        }
+                        Picker("Access Duration", selection: $selectedDuration) {
+                            ForEach(ShareDuration.allCases) { dur in
+                                Text(dur.label).tag(dur)
+                            }
+                        }
+                        if selectedCam?.supportsRecordingsDevice == true {
+                            Picker("Recording History Access", selection: $selectedRecWindow) {
+                                ForEach(RecWindow.allCases) { win in
+                                    Text(win.label).tag(win)
+                                }
+                            }
+                        }
                         Toggle("Allow My VIP Quota", isOn: $allowOwnerVip)
                         Button("Create Invite") { createShare() }
                     }
@@ -565,8 +821,14 @@ struct ShareTabView: View {
                             Text("Code: \(res.inviteCode)").font(.headline.monospaced())
                             Text(res.inviteUrl).font(.caption).foregroundColor(.secondary)
                             Button("Copy Invite Link") {
-                                UIPasteboard.general.string = res.inviteUrl
-                                onBanner("Invite link copied")
+                                UIPasteboard.general.setItems(
+                                    [[UTType.utf8PlainText.identifier: res.inviteUrl]],
+                                    options: [
+                                        .localOnly: true,
+                                        .expirationDate: Date().addingTimeInterval(300),
+                                    ]
+                                )
+                                onBanner("Invite link copied (local only, 5m)")
                             }
                         }
                     }
@@ -574,21 +836,43 @@ struct ShareTabView: View {
                     Section(header: Text("Active Shares (\(shares.count))")) {
                         ForEach(shares) { s in
                             HStack {
-                                VStack(alignment: .leading) {
+                                VStack(alignment: .leading, spacing: 5) {
                                     Text(s.claimedHint.isEmpty ? (s.recipientHint.isEmpty ? s.recipientPrefix : s.recipientHint) : s.claimedHint)
                                         .font(.subheadline.bold())
-                                    Text("Ch: \(s.allowedChannels) · \(s.claimed ? "Active" : "Pending")")
+                                    HStack(spacing: 6) {
+                                        let isPtzScope = ShareScope.allowsPtz(scope: s.scope)
+                                        Text(ShareScope.displayLabel(s.scope))
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(isPtzScope ? Color.blue.opacity(0.18) : Color.secondary.opacity(0.15))
+                                            .foregroundColor(isPtzScope ? .blue : .secondary)
+                                            .clipShape(Capsule())
+                                        if s.allowRecordings && s.recWindow != .none {
+                                            Text("Rec: \(s.recWindow.shortLabel)")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Color.purple.opacity(0.18))
+                                                .foregroundColor(.purple)
+                                                .clipShape(Capsule())
+                                        } else {
+                                            Text("Live only")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Color.secondary.opacity(0.15))
+                                                .foregroundColor(.secondary)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    Text("Ch: \(s.allowedChannels) · \(s.claimed ? "Active" : "Pending") · \(RecProtocol.formatExpirySummary(s.expiresAtMs))")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
                                 Button("Revoke", role: .destructive) {
-                                    guard let cid = selectedCam?.camId else { return }
-                                    Task {
-                                        try? await api.revokeShare(camId: cid, shareId: s.shareId)
-                                        onBanner("Share revoked")
-                                        await reloadShares()
-                                    }
+                                    sharePendingRevoke = s
                                 }
                                 .font(.caption.bold())
                             }
@@ -597,11 +881,40 @@ struct ShareTabView: View {
                 }
             }
             .navigationTitle("Share")
+            .confirmationDialog(
+                "Revoke Share Invite?",
+                isPresented: Binding(
+                    get: { sharePendingRevoke != nil },
+                    set: { if !$0 { sharePendingRevoke = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: sharePendingRevoke
+            ) { item in
+                Button("Revoke Access", role: .destructive) {
+                    guard let cid = selectedCam?.camId else { return }
+                    Task {
+                        do {
+                            try await api.revokeShare(camId: cid, shareId: item.shareId)
+                            onBanner("Share revoked")
+                            await reloadShares()
+                        } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+                            onUnauthorized()
+                        } catch {
+                            onBanner("Revoke failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This immediately revokes the share and disconnects active viewers using it.")
+            }
             .onAppear {
                 if selectedCamId.isEmpty { selectedCamId = ownedCameras.first?.camId ?? "" }
+                if selectedCam?.supportsRecordingsDevice != true { selectedRecWindow = .none }
                 Task { await reloadShares() }
             }
             .onChange(of: selectedCamId) { _ in
+                if selectedCam?.supportsRecordingsDevice != true { selectedRecWindow = .none }
                 Task { await reloadShares() }
             }
         }
@@ -615,10 +928,11 @@ struct ShareTabView: View {
                 let res = try await api.createShare(
                     camId: cam.camId,
                     friendEmail: friendEmail.isEmpty ? nil : friendEmail,
-                    scope: includeAudio ? "view_audio" : "view",
+                    scope: selectedScope.rawValue,
                     allowedChannels: allowedChannels.isEmpty ? nil : allowedChannels,
-                    expiresHours: 24,
-                    allowOwnerVip: allowOwnerVip
+                    expiresHours: selectedDuration.expiresInHours,
+                    allowOwnerVip: allowOwnerVip,
+                    recWindow: cam.supportsRecordingsDevice ? selectedRecWindow : .none
                 )
                 await MainActor.run {
                     created = res
@@ -627,6 +941,8 @@ struct ShareTabView: View {
                     onBanner(res.delivered ? "Share invite emailed!" : "Share invite created!")
                 }
                 await reloadShares()
+            } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+                onUnauthorized()
             } catch {
                 onBanner("Share failed: \(error.localizedDescription)")
             }
@@ -635,8 +951,13 @@ struct ShareTabView: View {
 
     private func reloadShares() async {
         guard let cid = selectedCam?.camId else { return }
-        if let list = try? await api.listShares(camId: cid) {
+        do {
+            let list = try await api.listShares(camId: cid)
             await MainActor.run { shares = list }
+        } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+            onUnauthorized()
+        } catch {
+            onBanner("Failed to load shares: \(error.localizedDescription)")
         }
     }
 }

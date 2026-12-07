@@ -1,6 +1,952 @@
 package us.fusscam.app.data
 
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+import java.net.URLDecoder
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
+import kotlin.math.roundToInt
+
+enum class RecWindow(
+    val wireValue: String,
+    val hours: Int,
+    val allowRecordings: Boolean,
+    val label: String,
+    val shortLabel: String,
+    val compactLabel: String,
+    val historyBadge: String,
+) {
+    NONE("none", 0, false, "Off (Live only)", "Off", "Off", "Live only"),
+    HOURS_24("24h", 24, true, "24 hours", "24h", "24h", "Last 24h"),
+    DAYS_7("7d", 168, true, "1 week", "1 week", "1w", "Last 1w"),
+    DAYS_30("30d", 720, true, "1 month", "1 month", "1m", "Last 1m"),
+    ALL("all", -1, true, "All recordings", "All", "All", "All History"),
+    ;
+
+    val rank: Int
+        get() = when (this) {
+            NONE -> 0
+            HOURS_24 -> 1
+            DAYS_7 -> 2
+            DAYS_30 -> 3
+            ALL -> 4
+        }
+
+    companion object {
+        fun fromWireOrNull(raw: String?): RecWindow? = when (raw?.trim()?.lowercase(Locale.US)) {
+            "none", "off" -> NONE
+            "24h", "1d" -> HOURS_24
+            "7d", "1w" -> DAYS_7
+            "30d", "1m" -> DAYS_30
+            "all" -> ALL
+            else -> null
+        }
+
+        fun fromHoursOrNull(hours: Int?): RecWindow? = when {
+            hours == null -> null
+            hours < 0 -> ALL
+            hours == 0 -> NONE
+            hours <= 24 -> HOURS_24
+            hours <= 168 -> DAYS_7
+            hours <= 720 -> DAYS_30
+            else -> ALL
+        }
+
+        fun resolve(
+            rawWindow: String?,
+            rawHours: Int?,
+            allowRecordings: Boolean?,
+            isOwner: Boolean = false,
+        ): RecWindow {
+            if (allowRecordings == false) return NONE
+            fromWireOrNull(rawWindow)?.let { return it }
+            fromHoursOrNull(rawHours)?.let { return it }
+            return when {
+                isOwner -> ALL
+                allowRecordings == true -> ALL
+                else -> NONE
+            }
+        }
+
+        fun filterOptionsFor(allowed: RecWindow): List<RecWindow> = when (allowed) {
+            NONE -> emptyList()
+            HOURS_24 -> listOf(HOURS_24)
+            DAYS_7 -> listOf(HOURS_24, DAYS_7)
+            DAYS_30 -> listOf(HOURS_24, DAYS_7, DAYS_30)
+            ALL -> listOf(HOURS_24, DAYS_7, DAYS_30, ALL)
+        }
+    }
+}
+
+enum class ShareDuration(
+    val expiresInHours: Int?,
+    val label: String,
+    val shortLabel: String,
+) {
+    FOREVER(null, "All (Until revoked)", "Until revoked"),
+    HOURS_24(24, "24 hours", "24 hours"),
+    DAYS_7(168, "1 week", "1 week"),
+    DAYS_30(720, "1 month", "1 month"),
+    ;
+}
+
+enum class RecZoomLevel(
+    val label: String,
+    val windowSec: Double,
+) {
+    HOURS_24("24h", 24 * 3600.0),
+    HOURS_6("6h", 6 * 3600.0),
+    HOUR_1("1h", 3600.0),
+    MIN_15("15m", 15 * 60.0),
+    ;
+}
+
+enum class RecTransportMode(val label: String) {
+    P2P_DC("P2P $0"),
+    VIP_RELAY("VIP Relay"),
+    CONNECTING("Connecting…"),
+}
+
+data class RecordingSpan(
+    val startIso: String,
+    val durationSec: Double,
+    val tier: String,
+    val startEpochMs: Long,
+) {
+    val endEpochMs: Long
+        get() = startEpochMs + (durationSec * 1000.0).toLong()
+}
+
+data class RecDaysResult(
+    val reqId: String = "",
+    val channel: String = "",
+    val ok: Boolean = false,
+    val dates: List<String> = emptyList(),
+    val tzOffset: String = "",
+    val totalSpans: Int = 0,
+    val error: String = "",
+)
+
+data class RecTimelineResult(
+    val reqId: String = "",
+    val channel: String = "",
+    val date: String = "",
+    val ok: Boolean = false,
+    val tzOffset: String = "",
+    val spans: List<RecordingSpan> = emptyList(),
+    val error: String = "",
+)
+
+data class RecMeta(
+    val reqId: String = "",
+    val channel: String = "",
+    val startIso: String = "",
+    val durationSec: Double = 0.0,
+    val mime: String = "video/mp4",
+    val hasAudio: Boolean = false,
+    val download: Boolean = false,
+    val chunkSize: Int = 16384,
+)
+
+data class FrpbFrame(
+    val reqId: String,
+    val payload: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FrpbFrame) return false
+        return reqId == other.reqId && payload.contentEquals(other.payload)
+    }
+
+    override fun hashCode(): Int = 31 * reqId.hashCode() + payload.contentHashCode()
+}
+
+data class RecTimelineUiState(
+    val loadingDays: Boolean = false,
+    val loadingTimeline: Boolean = false,
+    val loadingClip: Boolean = false,
+    val exportingClip: Boolean = false,
+    val availableDates: List<String> = emptyList(),
+    val selectedDate: String? = null,
+    val spans: List<RecordingSpan> = emptyList(),
+    val totalSpans: Int = 0,
+    val isPlayingRecording: Boolean = false,
+    val activeClipPath: String? = null,
+    val activeClipStartIso: String? = null,
+    val activeClipStartEpochMs: Long? = null,
+    val activeClipDurationSec: Double = 0.0,
+    val activeClipSeq: Long = 0L,
+    val downloadProgressBytes: Long = 0L,
+    val exportedClipPath: String? = null,
+    val exportSeq: Long = 0L,
+    val dataChannelOpen: Boolean = false,
+    val transportMode: RecTransportMode = RecTransportMode.CONNECTING,
+    val statusNotice: String? = null,
+    val noticeIsError: Boolean = false,
+    val noticeSeq: Long = 0L,
+)
+
+object RecProtocol {
+    const val DATA_CHANNEL_LABEL = "fuss-rec"
+    const val MAX_CLIP_BYTES = 32L * 1024L * 1024L
+    const val DEFAULT_PLAY_DURATION_SEC = 20.0
+    const val AUTO_ADVANCE_DURATION_SEC = 30.0
+    const val EXPORT_CLIP_DURATION_SEC = 30.0
+
+    private val DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+    private val SHORT_DATE_FMT = DateTimeFormatter.ofPattern("MMM d", Locale.US)
+
+    fun localTzOffsetMin(nowMs: Long = System.currentTimeMillis()): Int {
+        return TimeZone.getDefault().getOffset(nowMs) / 60_000
+    }
+
+    fun parseIso8601UtcMs(iso: String?): Long? {
+        val trimmed = iso?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()
+    }
+
+    fun formatIso8601Utc(epochMs: Long): String {
+        return DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(epochMs))
+    }
+
+    fun localDayBoundsEpochMs(dateStr: String, tzOffsetMin: Int): Pair<Long, Long>? {
+        if (!DATE_REGEX.matches(dateStr.trim())) return null
+        val localDate = runCatching { LocalDate.parse(dateStr.trim()) }.getOrNull() ?: return null
+        val utcMidnightMs = localDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+        val startMs = utcMidnightMs - tzOffsetMin.toLong() * 60_000L
+        return startMs to (startMs + 86_400_000L)
+    }
+
+    fun formatLocalTimeHms(epochMs: Long, tzOffsetMin: Int): String {
+        val zone = ZoneOffset.ofTotalSeconds(tzOffsetMin * 60)
+        val dt = Instant.ofEpochMilli(epochMs).atOffset(zone)
+        return String.format(Locale.US, "%02d:%02d:%02d", dt.hour, dt.minute, dt.second)
+    }
+
+    fun formatLocalTimeHm(epochMs: Long, tzOffsetMin: Int): String {
+        val zone = ZoneOffset.ofTotalSeconds(tzOffsetMin * 60)
+        val dt = Instant.ofEpochMilli(epochMs).atOffset(zone)
+        return String.format(Locale.US, "%02d:%02d", dt.hour, dt.minute)
+    }
+
+    fun formatDateChipLabel(dateStr: String, nowMs: Long = System.currentTimeMillis(), tzOffsetMin: Int = localTzOffsetMin(nowMs)): String {
+        val parsed = runCatching { LocalDate.parse(dateStr.trim()) }.getOrNull() ?: return dateStr
+        val zone = ZoneOffset.ofTotalSeconds(tzOffsetMin * 60)
+        val today = Instant.ofEpochMilli(nowMs).atOffset(zone).toLocalDate()
+        return when (parsed) {
+            today -> "Today"
+            today.minusDays(1) -> "Yesterday"
+            else -> parsed.format(SHORT_DATE_FMT)
+        }
+    }
+
+    fun earliestAllowedEpochMs(window: RecWindow, nowMs: Long = System.currentTimeMillis()): Long? = when (window) {
+        RecWindow.ALL -> null
+        RecWindow.NONE -> Long.MAX_VALUE
+        else -> nowMs - window.hours.toLong() * 3_600_000L
+    }
+
+    fun effectiveWindow(allowed: RecWindow, selectedFilter: RecWindow): RecWindow {
+        return if (selectedFilter.rank <= allowed.rank) selectedFilter else allowed
+    }
+
+    fun filterDatesForWindow(
+        dates: List<String>,
+        window: RecWindow,
+        nowMs: Long = System.currentTimeMillis(),
+        tzOffsetMin: Int = localTzOffsetMin(nowMs),
+    ): List<String> {
+        val valid = dates.filter { DATE_REGEX.matches(it.trim()) }.map { it.trim() }.distinct()
+        if (window == RecWindow.NONE) return emptyList()
+        val earliest = earliestAllowedEpochMs(window, nowMs) ?: return valid
+        return valid.filter { dateStr ->
+            val bounds = localDayBoundsEpochMs(dateStr, tzOffsetMin) ?: return@filter false
+            bounds.second > earliest
+        }
+    }
+
+    fun filterSpansForWindow(
+        spans: List<RecordingSpan>,
+        window: RecWindow,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<RecordingSpan> {
+        if (window == RecWindow.NONE) return emptyList()
+        val earliest = earliestAllowedEpochMs(window, nowMs) ?: return spans
+        return spans.mapNotNull { span ->
+            val endMs = span.endEpochMs
+            if (endMs <= earliest) return@mapNotNull null
+            if (span.startEpochMs >= earliest) {
+                span
+            } else {
+                val clippedDur = ((endMs - earliest).coerceAtLeast(1000L)) / 1000.0
+                span.copy(
+                    startIso = formatIso8601Utc(earliest),
+                    durationSec = clippedDur,
+                    startEpochMs = earliest,
+                )
+            }
+        }
+    }
+
+    fun clampEpochMsToWindow(
+        epochMs: Long,
+        window: RecWindow,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long? {
+        if (window == RecWindow.NONE) return null
+        val earliest = earliestAllowedEpochMs(window, nowMs) ?: return epochMs
+        return epochMs.coerceAtLeast(earliest)
+    }
+
+    fun findSpanAtOrAfter(spans: List<RecordingSpan>, targetMs: Long): RecordingSpan? {
+        if (spans.isEmpty()) return null
+        val sorted = spans.sortedBy { it.startEpochMs }
+        sorted.firstOrNull { targetMs >= it.startEpochMs && targetMs < it.endEpochMs }?.let { return it }
+        sorted.firstOrNull { it.startEpochMs >= targetMs }?.let { return it }
+        return sorted.last()
+    }
+
+    fun buildRecDaysJson(
+        reqId: String,
+        channel: String,
+        tzOffsetMin: Int = localTzOffsetMin(),
+    ): JSONObject {
+        val obj = JSONObject()
+            .put("type", "rec_days")
+            .put("req_id", reqId.trim())
+            .put("tz_offset_min", tzOffsetMin)
+        val cleanCh = channel.trim()
+        if (cleanCh.isNotEmpty()) obj.put("channel", cleanCh)
+        return obj
+    }
+
+    fun buildRecTimelineJson(
+        reqId: String,
+        channel: String,
+        date: String,
+        tzOffsetMin: Int = localTzOffsetMin(),
+    ): JSONObject {
+        val obj = JSONObject()
+            .put("type", "rec_timeline")
+            .put("req_id", reqId.trim())
+            .put("date", date.trim())
+            .put("tz_offset_min", tzOffsetMin)
+        val cleanCh = channel.trim()
+        if (cleanCh.isNotEmpty()) obj.put("channel", cleanCh)
+        return obj
+    }
+
+    fun buildRecPlayJson(
+        reqId: String,
+        channel: String,
+        startIso: String,
+        durationSec: Double = DEFAULT_PLAY_DURATION_SEC,
+        audio: Boolean = true,
+        download: Boolean = false,
+    ): JSONObject {
+        val clampedDur = durationSec.coerceIn(1.0, 300.0)
+        val obj = JSONObject()
+            .put("type", "rec_play")
+            .put("req_id", reqId.trim())
+            .put("start", startIso.trim())
+            .put("audio", audio)
+            .put("download", download)
+        if (clampedDur == clampedDur.toInt().toDouble()) {
+            obj.put("duration", clampedDur.toInt())
+        } else {
+            obj.put("duration", (clampedDur * 100.0).roundToInt() / 100.0)
+        }
+        val cleanCh = channel.trim()
+        if (cleanCh.isNotEmpty()) obj.put("channel", cleanCh)
+        return obj
+    }
+
+    fun buildRecAbortJson(reqId: String): JSONObject {
+        return JSONObject()
+            .put("type", "rec_abort")
+            .put("req_id", reqId.trim())
+    }
+
+    fun parseRecDaysResult(msg: JSONObject): RecDaysResult {
+        val datesArr = msg.optJSONArray("dates")
+        val dates = mutableListOf<String>()
+        if (datesArr != null) {
+            for (i in 0 until datesArr.length()) {
+                if (!datesArr.isNull(i)) {
+                    val d = datesArr.optString(i, "").trim()
+                    if (DATE_REGEX.matches(d)) dates.add(d)
+                }
+            }
+        }
+        return RecDaysResult(
+            reqId = if (msg.isNull("req_id")) "" else msg.optString("req_id", "").trim(),
+            channel = if (msg.isNull("channel")) "" else msg.optString("channel", "").trim(),
+            ok = msg.optBoolean("ok", false),
+            dates = dates.distinct().sortedDescending(),
+            tzOffset = if (msg.isNull("tz_offset")) "" else msg.optString("tz_offset", "").trim(),
+            totalSpans = msg.optInt("total_spans", 0),
+            error = if (msg.isNull("error")) "" else msg.optString("error", "").trim(),
+        )
+    }
+
+    fun parseRecTimelineResult(msg: JSONObject): RecTimelineResult {
+        val spansArr = msg.optJSONArray("spans")
+        val spans = mutableListOf<RecordingSpan>()
+        if (spansArr != null) {
+            for (i in 0 until spansArr.length()) {
+                val s = spansArr.optJSONObject(i) ?: continue
+                val startIso = if (s.isNull("start")) "" else s.optString("start", "").trim()
+                val startMs = parseIso8601UtcMs(startIso) ?: continue
+                val dur = s.optDouble("duration", 0.0)
+                if (!dur.isFinite() || dur <= 0.0) continue
+                val tier = (if (s.isNull("tier")) "" else s.optString("tier", "ssd"))
+                    .trim()
+                    .lowercase(Locale.US)
+                    .ifBlank { "ssd" }
+                spans.add(
+                    RecordingSpan(
+                        startIso = startIso,
+                        durationSec = dur,
+                        tier = tier,
+                        startEpochMs = startMs,
+                    )
+                )
+            }
+        }
+        spans.sortBy { it.startEpochMs }
+        return RecTimelineResult(
+            reqId = if (msg.isNull("req_id")) "" else msg.optString("req_id", "").trim(),
+            channel = if (msg.isNull("channel")) "" else msg.optString("channel", "").trim(),
+            date = if (msg.isNull("date")) "" else msg.optString("date", "").trim(),
+            ok = msg.optBoolean("ok", false),
+            tzOffset = if (msg.isNull("tz_offset")) "" else msg.optString("tz_offset", "").trim(),
+            spans = spans,
+            error = if (msg.isNull("error")) "" else msg.optString("error", "").trim(),
+        )
+    }
+
+    fun parseRecMeta(msg: JSONObject): RecMeta {
+        return RecMeta(
+            reqId = if (msg.isNull("req_id")) "" else msg.optString("req_id", "").trim(),
+            channel = if (msg.isNull("channel")) "" else msg.optString("channel", "").trim(),
+            startIso = if (msg.isNull("start")) "" else msg.optString("start", "").trim(),
+            durationSec = msg.optDouble("duration", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            mime = (if (msg.isNull("mime")) "" else msg.optString("mime", "video/mp4")).ifBlank { "video/mp4" },
+            hasAudio = msg.optBoolean("has_audio", false),
+            download = msg.optBoolean("download", false),
+            chunkSize = msg.optInt("chunk_size", 16384).coerceAtLeast(1024),
+        )
+    }
+
+    /**
+     * Parses a binary FRPB clip chunk frame:
+     * bytes[0..3] = 'F','R','P','B' (0x46, 0x52, 0x50, 0x42)
+     * bytes[4]    = reqIdLen (unsigned 1..48)
+     * bytes[5..5+reqIdLen-1] = ASCII reqId
+     * bytes[5+reqIdLen..end] = raw MP4 chunk payload
+     */
+    fun parseFrpbFrame(data: ByteArray): FrpbFrame? {
+        if (data.size < 6) return null
+        if (data[0] != 0x46.toByte() ||
+            data[1] != 0x52.toByte() ||
+            data[2] != 0x50.toByte() ||
+            data[3] != 0x42.toByte()
+        ) {
+            return null
+        }
+        val reqIdLen = data[4].toInt() and 0xFF
+        if (reqIdLen !in 1..48) return null
+        val payloadOffset = 5 + reqIdLen
+        if (payloadOffset > data.size) return null
+        val reqId = String(data, 5, reqIdLen, Charsets.US_ASCII)
+        if (reqId.isBlank()) return null
+        val payload = data.copyOfRange(payloadOffset, data.size)
+        return FrpbFrame(reqId = reqId, payload = payload)
+    }
+
+    fun parseShareItem(s: JSONObject): ShareItem? {
+        val shareId = if (s.has("share_id") && !s.isNull("share_id")) s.optString("share_id", "") else ""
+        if (shareId.isBlank()) return null
+        val explicitAllowRec = if (s.has("allow_recordings") && !s.isNull("allow_recordings")) {
+            s.opt("allow_recordings") as? Boolean
+        } else null
+        val rawRecWindow = if (s.has("rec_window") && !s.isNull("rec_window")) s.optString("rec_window", "") else null
+        val rawRecHours = if (s.has("rec_window_hours") && !s.isNull("rec_window_hours")) {
+            (s.opt("rec_window_hours") as? Number)?.toInt()
+        } else null
+        val resolvedWindow = RecWindow.resolve(
+            rawWindow = rawRecWindow,
+            rawHours = rawRecHours,
+            allowRecordings = explicitAllowRec,
+            isOwner = false,
+        )
+        val allowRec = explicitAllowRec ?: resolvedWindow.allowRecordings
+        val resolvedHours = rawRecHours ?: resolvedWindow.hours
+        val expiresAtMs = if (s.has("expires_at") && !s.isNull("expires_at")) {
+            (s.opt("expires_at") as? Number)?.toLong()?.takeIf { it > 0L }
+        } else null
+        return ShareItem(
+            shareId = shareId,
+            recipientPrefix = if (s.isNull("recipient_prefix")) "" else s.optString("recipient_prefix", ""),
+            recipientHint = if (s.isNull("recipient_hint")) "" else s.optString("recipient_hint", ""),
+            claimed = s.optBoolean("claimed", false),
+            claimedPrefix = if (s.has("claimed_prefix") && !s.isNull("claimed_prefix")) s.optString("claimed_prefix", "").takeIf { it.isNotEmpty() } else null,
+            claimedHint = if (s.isNull("claimed_hint")) "" else s.optString("claimed_hint", ""),
+            scope = (if (s.isNull("scope")) "" else s.optString("scope", "view")).ifBlank { "view" },
+            allowedChannels = (if (s.isNull("allowed_channels")) "" else s.optString("allowed_channels", "*")).ifBlank { "*" },
+            allowOwnerVip = s.optBoolean("allow_owner_vip", false),
+            allowRecordings = allowRec && resolvedWindow != RecWindow.NONE,
+            recWindow = if (allowRec) resolvedWindow else RecWindow.NONE,
+            recWindowHours = if (allowRec) resolvedHours else 0,
+            expiresAtMs = expiresAtMs,
+        )
+    }
+
+    fun formatExpirySummary(expiresAtMs: Long?, nowMs: Long = System.currentTimeMillis()): String {
+        if (expiresAtMs == null || expiresAtMs <= 0L) return "Until revoked"
+        val diffMs = expiresAtMs - nowMs
+        if (diffMs <= 0L) return "Expired"
+        val totalHours = (diffMs + 3_599_999L) / 3_600_000L
+        return when {
+            totalHours < 24L -> "Expires in ${totalHours}h"
+            totalHours < 24L * 31L -> "Expires in ${(totalHours + 23L) / 24L}d"
+            else -> {
+                val zone = ZoneOffset.ofTotalSeconds(localTzOffsetMin(nowMs) * 60)
+                val dt = Instant.ofEpochMilli(expiresAtMs).atOffset(zone).toLocalDate()
+                "Expires ${dt.format(SHORT_DATE_FMT)}"
+            }
+        }
+    }
+
+    fun formatBytes(bytes: Long): String = when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    fun friendlyError(errorCode: String, fallbackMsg: String = ""): String {
+        return when (errorCode.trim().lowercase(Locale.US)) {
+            "rec_window_exceeded" -> "Outside your allowed recording history window"
+            "rec_forbidden" -> "Recording access not permitted on this share"
+            "channel_not_allowed" -> "Channel not permitted"
+            "publisher_offline" -> "NVR offline"
+            "recordings_unsupported" -> "Recordings unavailable on this device"
+            "rate_limited" -> "Too fast — please wait a moment"
+            else -> fallbackMsg.trim().ifBlank {
+                errorCode.trim().replace('_', ' ').replaceFirstChar { it.uppercase() }
+                    .ifBlank { "Recording request failed" }
+            }
+        }
+    }
+}
+
+enum class ShareScope(
+    val wireValue: String,
+    val label: String,
+    val allowsAudio: Boolean,
+    val allowsPtz: Boolean,
+) {
+    VIEW("view", "Video Only", allowsAudio = false, allowsPtz = false),
+    VIEW_AUDIO("view_audio", "Video + Audio", allowsAudio = true, allowsPtz = false),
+    VIEW_PTZ("view_ptz", "Video + PTZ", allowsAudio = false, allowsPtz = true),
+    VIEW_AUDIO_PTZ("view_audio_ptz", "Video + Audio + PTZ", allowsAudio = true, allowsPtz = true),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): ShareScope = when (raw?.trim()) {
+            "view_audio" -> VIEW_AUDIO
+            "view_ptz" -> VIEW_PTZ
+            "view_audio_ptz" -> VIEW_AUDIO_PTZ
+            else -> VIEW
+        }
+
+        fun displayLabel(scope: String?): String = when (scope?.trim()) {
+            "owner" -> "Owner"
+            "view_audio" -> VIEW_AUDIO.label
+            "view_ptz" -> VIEW_PTZ.label
+            "view_audio_ptz" -> VIEW_AUDIO_PTZ.label
+            else -> VIEW.label
+        }
+
+        fun allowsPtz(scope: String?, role: String? = null): Boolean {
+            return role == "owner" || scope == "owner" || scope == "view_ptz" || scope == "view_audio_ptz"
+        }
+    }
+}
+
+enum class PtzDirection(val wireValue: String) {
+    LEFT("left"),
+    RIGHT("right"),
+    UP("up"),
+    DOWN("down"),
+    UP_LEFT("up_left"),
+    UP_RIGHT("up_right"),
+    DOWN_LEFT("down_left"),
+    DOWN_RIGHT("down_right"),
+}
+
+enum class PtzSpeed(val label: String, val value: Double) {
+    SLOW("Slow", 0.3),
+    NORMAL("Normal", 0.6),
+    FAST("Fast", 1.0),
+}
+
+data class PtzCaps(
+    val ptz: Boolean = false,
+    val presets: Int = 0,
+    val home: Boolean = true,
+    val setHome: Boolean = false,
+    val calibrate: Boolean = false,
+    val absRel: Boolean = false,
+)
+
+data class PtzPreset(
+    val token: Int,
+    val name: String,
+    val pan: Double = 0.0,
+    val tilt: Double = 0.0,
+)
+
+data class PtzResult(
+    val reqId: String = "",
+    val channel: String = "",
+    val action: String = "",
+    val ok: Boolean = false,
+    val error: String = "",
+    val msg: String = "",
+    val pan: Double? = null,
+    val tilt: Double? = null,
+    val calibrating: Boolean? = null,
+    val token: Int? = null,
+    val presets: List<PtzPreset>? = null,
+)
+
+data class EffectivePtzCaps(
+    val supported: Boolean = false,
+    val presetsCount: Int = 0,
+    val home: Boolean = false,
+    val setHome: Boolean = false,
+    val calibrate: Boolean = false,
+    val absRel: Boolean = false,
+)
+
+data class PtzUiState(
+    val pan: Double? = null,
+    val tilt: Double? = null,
+    val calibrating: Boolean = false,
+    val presets: List<PtzPreset> = emptyList(),
+    val activeDir: PtzDirection? = null,
+    val statusNotice: String? = null,
+    val noticeIsError: Boolean = false,
+    val noticeSeq: Long = 0L,
+) {
+    fun formattedPosition(): String? {
+        val p = pan ?: return null
+        val t = tilt ?: return null
+        return String.format(Locale.US, "Pan %+.2f · Tilt %+.2f", p, t)
+    }
+}
+
+object PtzProtocol {
+    const val DEFAULT_MOVE_TIMEOUT_MS = 1800
+    const val MOVE_HEARTBEAT_INTERVAL_MS = 900L
+    const val MAX_PRESETS = 8
+
+    private val VALID_ACTIONS = setOf(
+        "move",
+        "stop",
+        "home",
+        "set_home",
+        "abs",
+        "rel",
+        "preset_list",
+        "preset_goto",
+        "preset_set",
+        "preset_remove",
+        "status",
+        "calibrate",
+        "calibrate_abort",
+    )
+
+    private fun JSONObject.safeString(key: String, fallback: String = ""): String {
+        if (!has(key) || isNull(key)) return fallback
+        return optString(key, fallback)
+    }
+
+    private fun JSONObject.safeDoubleOrNull(key: String): Double? {
+        if (!has(key) || isNull(key)) return null
+        val raw = opt(key)
+        val num = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.toDoubleOrNull()
+            else -> null
+        }
+        return num?.takeIf { it.isFinite() }
+    }
+
+    private fun JSONObject.safeBoolOrNull(key: String): Boolean? {
+        if (!has(key) || isNull(key)) return null
+        return opt(key) as? Boolean
+    }
+
+    private fun JSONObject.safeIntOrNull(key: String): Int? {
+        if (!has(key) || isNull(key)) return null
+        val raw = opt(key)
+        return when (raw) {
+            is Int -> raw
+            is Long -> raw.toInt()
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite() && d == d.toInt().toDouble()) d.toInt() else null
+            }
+            else -> null
+        }
+    }
+
+    private fun round2(v: Double): Double = (v * 100.0).roundToInt() / 100.0
+    private fun round3(v: Double): Double = (v * 1000.0).roundToInt() / 1000.0
+
+    fun resolveCanPtz(role: String, scope: String, explicitCanPtz: Boolean? = null): Boolean {
+        return explicitCanPtz ?: ShareScope.allowsPtz(scope, role)
+    }
+
+    fun parseCameraItem(c: JSONObject): CameraItem? {
+        val camId = c.safeString("cam_id").takeIf { it.isNotEmpty() } ?: return null
+        val role = c.safeString("role", "owner").ifBlank { "owner" }
+        val scope = c.safeString("scope", if (role == "owner") "owner" else "view")
+            .ifBlank { if (role == "owner") "owner" else "view" }
+        val isOwner = role == "owner" || scope == "owner"
+        val explicitCanPtz = c.safeBoolOrNull("can_ptz")
+        val explicitAllowRec = c.safeBoolOrNull("allow_recordings")
+        val rawRecWindow = c.safeString("rec_window").takeIf { it.isNotBlank() }
+        val rawRecHours = c.safeIntOrNull("rec_window_hours")
+        val resolvedWindow = RecWindow.resolve(
+            rawWindow = rawRecWindow,
+            rawHours = rawRecHours,
+            allowRecordings = explicitAllowRec,
+            isOwner = isOwner,
+        )
+        val allowRec = (explicitAllowRec ?: (isOwner || resolvedWindow.allowRecordings)) &&
+            resolvedWindow != RecWindow.NONE
+        val resolvedHours = if (!allowRec) 0 else (rawRecHours ?: resolvedWindow.hours)
+        return CameraItem(
+            camId = camId,
+            label = c.safeString("label", "Camera").ifBlank { "Camera" },
+            role = role,
+            scope = scope,
+            streamModes = c.safeString("stream_modes", "webrtc").ifBlank { "webrtc" },
+            allowedChannels = c.safeString("allowed_channels", "*").ifBlank { "*" },
+            online = c.optBoolean("online", false),
+            canPtz = resolveCanPtz(role, scope, explicitCanPtz),
+            allowRecordings = allowRec,
+            recWindow = if (allowRec) resolvedWindow else RecWindow.NONE,
+            recWindowHours = resolvedHours,
+        )
+    }
+
+    fun parseNvrChannels(arr: JSONArray?): List<NvrChannel> {
+        if (arr == null) return emptyList()
+        val parsed = mutableListOf<NvrChannel>()
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            val name = c.safeString("name").trim()
+            if (name.isBlank()) continue
+            parsed.add(
+                NvrChannel(
+                    name = name,
+                    res = c.safeString("res"),
+                    online = c.optBoolean("online", true),
+                    audio = c.optBoolean("audio", false),
+                    ptz = c.optBoolean("ptz", false),
+                    ptzPresets = c.optBoolean("ptz_presets", false),
+                    ptzCal = c.optBoolean("ptz_cal", false),
+                    recording = c.optBoolean("recording", false),
+                    streamRole = c.safeString("stream_role").trim(),
+                )
+            )
+        }
+        return parsed
+    }
+
+    fun parsePtzCaps(msg: JSONObject): PtzCaps {
+        val presets = (msg.safeIntOrNull("presets") ?: 0).coerceIn(0, 32)
+        val home = if (msg.has("home") && !msg.isNull("home")) msg.optBoolean("home", true) else true
+        return PtzCaps(
+            ptz = msg.optBoolean("ptz", false),
+            presets = presets,
+            home = home,
+            setHome = msg.optBoolean("set_home", false),
+            calibrate = msg.optBoolean("calibrate", false),
+            absRel = msg.optBoolean("abs_rel", false),
+        )
+    }
+
+    fun parsePtzResult(msg: JSONObject): PtzResult {
+        val presetsArr = msg.optJSONArray("presets")
+        val presets = if (presetsArr != null) {
+            val byToken = LinkedHashMap<Int, PtzPreset>()
+            for (i in 0 until presetsArr.length()) {
+                val p = presetsArr.optJSONObject(i) ?: continue
+                val tok = p.safeIntOrNull("token") ?: continue
+                if (tok !in 1..MAX_PRESETS) continue
+                val name = p.safeString("name").trim().ifBlank { "Preset $tok" }
+                val pan = p.safeDoubleOrNull("pan") ?: 0.0
+                val tilt = p.safeDoubleOrNull("tilt") ?: 0.0
+                byToken[tok] = PtzPreset(token = tok, name = name, pan = pan, tilt = tilt)
+                if (byToken.size >= MAX_PRESETS) break
+            }
+            byToken.values.sortedBy { it.token }
+        } else {
+            null
+        }
+        val tok = msg.safeIntOrNull("token")?.takeIf { it in 1..MAX_PRESETS }
+        return PtzResult(
+            reqId = msg.safeString("req_id").trim(),
+            channel = msg.safeString("channel").trim(),
+            action = msg.safeString("action").trim(),
+            ok = msg.optBoolean("ok", false),
+            error = msg.safeString("error").trim(),
+            msg = msg.safeString("msg").trim(),
+            pan = msg.safeDoubleOrNull("pan"),
+            tilt = msg.safeDoubleOrNull("tilt"),
+            calibrating = msg.safeBoolOrNull("calibrating"),
+            token = tok,
+            presets = presets,
+        )
+    }
+
+    fun resolveEffectiveCaps(
+        channels: List<NvrChannel>,
+        activeChannel: String,
+        directCaps: PtzCaps?,
+    ): EffectivePtzCaps {
+        if (channels.isNotEmpty()) {
+            val ch = channels.firstOrNull { it.name == activeChannel } ?: return EffectivePtzCaps()
+            if (!ch.ptz) return EffectivePtzCaps()
+            return EffectivePtzCaps(
+                supported = true,
+                presetsCount = if (ch.ptzPresets) MAX_PRESETS else 0,
+                home = true,
+                setHome = true,
+                calibrate = ch.ptzCal,
+                absRel = true,
+            )
+        }
+        val c = directCaps ?: return EffectivePtzCaps()
+        if (!c.ptz) return EffectivePtzCaps()
+        return EffectivePtzCaps(
+            supported = true,
+            presetsCount = c.presets.coerceIn(0, MAX_PRESETS),
+            home = c.home,
+            setHome = c.setHome,
+            calibrate = c.calibrate,
+            absRel = c.absRel,
+        )
+    }
+
+    fun buildCommandJson(
+        action: String,
+        reqId: String,
+        channel: String? = null,
+        dir: PtzDirection? = null,
+        speed: Double? = null,
+        timeoutMs: Int? = null,
+        token: Int? = null,
+        pan: Double? = null,
+        tilt: Double? = null,
+        dx: Double? = null,
+        dy: Double? = null,
+    ): JSONObject {
+        require(action in VALID_ACTIONS) { "Unsupported PTZ action: $action" }
+        val obj = JSONObject()
+            .put("type", "ptz")
+            .put("action", action)
+        val cleanReqId = reqId.trim()
+        if (cleanReqId.isNotEmpty()) {
+            obj.put("req_id", cleanReqId)
+        }
+        val cleanChannel = channel?.trim().orEmpty()
+        if (cleanChannel.isNotEmpty()) {
+            obj.put("channel", cleanChannel)
+        }
+        when (action) {
+            "move" -> {
+                requireNotNull(dir) { "PTZ move requires direction" }
+                obj.put("dir", dir.wireValue)
+                obj.put("speed", round2((speed ?: PtzSpeed.NORMAL.value).coerceIn(0.1, 1.0)))
+                obj.put("timeout_ms", (timeoutMs ?: DEFAULT_MOVE_TIMEOUT_MS).coerceIn(300, 2500))
+            }
+            "home" -> {
+                obj.put("speed", round2((speed ?: 0.8).coerceIn(0.1, 1.0)))
+            }
+            "abs" -> {
+                requireNotNull(pan) { "PTZ abs requires pan" }
+                requireNotNull(tilt) { "PTZ abs requires tilt" }
+                obj.put("pan", round3(pan.coerceIn(-1.0, 1.0)))
+                obj.put("tilt", round3(tilt.coerceIn(-1.0, 1.0)))
+                obj.put("speed", round2((speed ?: 0.8).coerceIn(0.1, 1.0)))
+            }
+            "rel" -> {
+                requireNotNull(dx) { "PTZ rel requires dx" }
+                requireNotNull(dy) { "PTZ rel requires dy" }
+                obj.put("dx", round3(dx.coerceIn(-1.0, 1.0)))
+                obj.put("dy", round3(dy.coerceIn(-1.0, 1.0)))
+                obj.put("speed", round2((speed ?: PtzSpeed.NORMAL.value).coerceIn(0.1, 1.0)))
+            }
+            "preset_goto" -> {
+                val tok = requireNotNull(token) { "PTZ preset_goto requires token" }
+                require(tok in 1..MAX_PRESETS) { "Preset token must be 1..$MAX_PRESETS" }
+                obj.put("token", tok)
+                obj.put("speed", round2((speed ?: 0.8).coerceIn(0.1, 1.0)))
+            }
+            "preset_remove" -> {
+                val tok = requireNotNull(token) { "PTZ preset_remove requires token" }
+                require(tok in 1..MAX_PRESETS) { "Preset token must be 1..$MAX_PRESETS" }
+                obj.put("token", tok)
+            }
+            "preset_set" -> {
+                if (token != null) {
+                    require(token in 1..MAX_PRESETS) { "Preset token must be 1..$MAX_PRESETS" }
+                    obj.put("token", token)
+                }
+            }
+        }
+        return obj
+    }
+
+    fun friendlyError(errorCode: String, fallbackMsg: String = ""): String {
+        return when (errorCode.trim().lowercase(Locale.US)) {
+            "calibrating" -> "Camera is calibrating…"
+            "ptz_forbidden" -> "PTZ permission denied"
+            "owner_only" -> "Owner permission required"
+            "camera_unreachable" -> "Camera unreachable"
+            "publisher_offline" -> "Camera offline"
+            "rate_limited" -> "Too fast — rate limited"
+            "channel_not_allowed" -> "Channel not permitted"
+            "invalid_token" -> "Invalid preset slot"
+            "preset_not_found" -> "Preset slot is empty"
+            "unsupported", "ptz_unsupported" -> "PTZ unsupported on this channel"
+            else -> fallbackMsg.trim().ifBlank {
+                errorCode.trim().replace('_', ' ').replaceFirstChar { it.uppercase() }
+                    .ifBlank { "PTZ command failed" }
+            }
+        }
+    }
+}
+
+data class OtpGateResult(
+    val challenge: String,
+    val difficulty: Int,
+    val turnstileSiteKey: String? = null,
+    val spikeActive: Boolean = false,
+)
 
 data class UserProfile(
     val userHash: String,
@@ -22,9 +968,17 @@ data class CameraItem(
     val streamModes: String,
     val allowedChannels: String,
     val online: Boolean,
+    val canPtz: Boolean = ShareScope.allowsPtz(scope, role),
+    val allowRecordings: Boolean = (role == "owner" || scope == "owner"),
+    val recWindow: RecWindow = if (role == "owner" || scope == "owner") RecWindow.ALL else RecWindow.NONE,
+    val recWindowHours: Int = recWindow.hours,
 ) {
+    val isOwner: Boolean get() = role == "owner" || scope == "owner"
     val isNvr: Boolean get() = streamModes.contains("nvr")
     val supportsWebRtc: Boolean get() = streamModes.contains("webrtc")
+    val supportsRecordingsDevice: Boolean get() = isNvr || streamModes.contains("rec")
+    val canAccessRecordings: Boolean
+        get() = supportsRecordingsDevice && (isOwner || (allowRecordings && recWindow != RecWindow.NONE))
 }
 
 data class NvrChannel(
@@ -32,6 +986,11 @@ data class NvrChannel(
     val res: String = "",
     val online: Boolean = true,
     val audio: Boolean = false,
+    val ptz: Boolean = false,
+    val ptzPresets: Boolean = false,
+    val ptzCal: Boolean = false,
+    val recording: Boolean = false,
+    val streamRole: String = "",
 )
 
 data class IceConfig(
@@ -71,6 +1030,10 @@ data class ShareItem(
     val scope: String,
     val allowedChannels: String,
     val allowOwnerVip: Boolean,
+    val allowRecordings: Boolean = false,
+    val recWindow: RecWindow = RecWindow.NONE,
+    val recWindowHours: Int = 0,
+    val expiresAtMs: Long? = null,
 )
 
 data class ShareCreateResult(
@@ -148,21 +1111,297 @@ object WallStateLogic {
         }
     }
 
+    private val CAM_ID_REGEX = Regex("^[0-9a-f]{16,64}$")
+    private val SHARE_ID_REGEX = Regex("^[0-9a-f]{12,64}$")
+    private val OTP_CODE_REGEX = Regex("^[A-Za-z0-9-]{6,24}$")
+
+    fun isValidCamId(camId: String): Boolean = CAM_ID_REGEX.matches(camId)
+
+    fun isValidShareId(shareId: String): Boolean = SHARE_ID_REGEX.matches(shareId)
+
+    fun isValidServerUrl(raw: String, allowHttpForDebug: Boolean = false): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.code < 0x20 }) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val schemeOk = scheme == "https" || (allowHttpForDebug && scheme == "http")
+        return schemeOk && !uri.host.isNullOrBlank() && uri.userInfo == null && uri.query == null && uri.fragment == null
+    }
+
+    fun isValidRtspUrl(raw: String, allowEmpty: Boolean = false): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return allowEmpty
+        if (trimmed.any { it.isWhitespace() || it.code < 0x20 }) return false
+        val lower = trimmed.lowercase()
+        val afterScheme = when {
+            lower.startsWith("rtsp://") -> trimmed.substring(7)
+            lower.startsWith("rtsps://") -> trimmed.substring(8)
+            else -> return false
+        }
+        val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        val hostPort = authority.substringAfterLast('@')
+        if (hostPort.isEmpty()) return false
+        val host = if (hostPort.startsWith("[")) {
+            val end = hostPort.indexOf(']')
+            if (end <= 1) return false
+            hostPort.substring(1, end)
+        } else {
+            hostPort.substringBefore(':')
+        }
+        return host.isNotBlank()
+    }
+
     /**
-     * Parses a Fuss-Cam QR payload or raw 8-char OTP into (kind, code).
-     * Supports https://fuss-cam.us/#claim=XXXX-XXXX, #share=XXXX-XXXX, or raw OTP.
+     * Masks RTSP credentials in UI display strings (rtsp://user:pass@host/path -> rtsp://user:••••@host/path).
+     */
+    fun maskRtspPassword(raw: String): String {
+        val trimmed = raw.trim()
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep < 0) return trimmed
+        val afterSchemeIdx = schemeSep + 3
+        val rest = trimmed.substring(afterSchemeIdx)
+        val pathStart = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        val authority = if (pathStart >= 0) rest.substring(0, pathStart) else rest
+        val suffix = if (pathStart >= 0) rest.substring(pathStart) else ""
+        val atIdx = authority.lastIndexOf('@')
+        if (atIdx < 0) return trimmed
+        val userInfo = authority.substring(0, atIdx)
+        val hostPart = authority.substring(atIdx + 1)
+        val colonIdx = userInfo.indexOf(':')
+        val maskedUserInfo = if (colonIdx >= 0) {
+            userInfo.substring(0, colonIdx + 1) + "••••"
+        } else {
+            userInfo
+        }
+        return trimmed.substring(0, afterSchemeIdx) + maskedUserInfo + "@" + hostPart + suffix
+    }
+
+    /**
+     * Parses a Fuss-Cam QR payload or raw OTP into (kind, code).
+     * Strictly requires https://fuss-cam.us origin for URL payloads (percent-decoded, split before '&'),
+     * or a raw OTP matching ^[A-Za-z0-9-]{6,24}$. Returns ("invalid", "") for anything else.
      */
     fun parseQrCode(raw: String): Pair<String, String> {
         val trimmed = raw.trim()
-        val claimIdx = trimmed.indexOf("#claim=")
-        if (claimIdx >= 0) return "claim" to trimmed.substring(claimIdx + 7).trim()
-        val shareIdx = trimmed.indexOf("#share=")
-        if (shareIdx >= 0) return "share" to trimmed.substring(shareIdx + 7).trim()
-        return "raw" to trimmed
+        if (trimmed.isEmpty()) return "invalid" to ""
+
+        if (trimmed.contains("://")) {
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return "invalid" to ""
+            if (!uri.scheme.equals("https", ignoreCase = true)) return "invalid" to ""
+            if (!uri.host.equals("fuss-cam.us", ignoreCase = true)) return "invalid" to ""
+            if (uri.port != -1 && uri.port != 443) return "invalid" to ""
+
+            val rawFrag = uri.rawFragment ?: return "invalid" to ""
+            val (kind, rawVal) = when {
+                rawFrag.startsWith("claim=") -> "claim" to rawFrag.substring(6)
+                rawFrag.startsWith("share=") -> "share" to rawFrag.substring(6)
+                else -> return "invalid" to ""
+            }
+            val beforeAmp = rawVal.substringBefore('&')
+            val decoded = runCatching { URLDecoder.decode(beforeAmp, "UTF-8") }.getOrNull()?.trim()
+                ?: return "invalid" to ""
+            if (!OTP_CODE_REGEX.matches(decoded)) return "invalid" to ""
+            return kind to decoded
+        }
+
+        return if (OTP_CODE_REGEX.matches(trimmed)) {
+            "raw" to trimmed
+        } else {
+            "invalid" to ""
+        }
     }
 
     fun boundedBackoffMs(attempt: Int): Long {
         val clamped = attempt.coerceIn(0, 4)
         return (2000L shl clamped).coerceAtMost(20_000L)
+    }
+}
+
+// ── UDCP v1 Unified Device Control Protocol Models ───────────────────────────
+
+data class UdcpControls(
+    val chime: Boolean = false,
+    val siren: Boolean = false,
+    val floodlight: Boolean = false,
+    val irMode: List<String> = emptyList(),
+    val frontLed: List<String> = emptyList(),
+    val aiDetect: Boolean = false,
+    val speakIp: Boolean = false,
+    val ptz: Boolean = false,
+    val talk: Boolean = false,
+    val bleSetup: Boolean = false,
+    val snapshot: Boolean = false,
+    val otaStatus: Boolean = false,
+    val reboot: Boolean = false,
+    val factoryReset: Boolean = false,
+)
+
+data class UdcpDeviceCaps(
+    val proto: String = "udcp/1",
+    val channel: String = "",
+    val deviceClass: String = "camera",
+    val platform: String = "",
+    val model: String = "",
+    val firmware: String = "",
+    val features: List<String> = emptyList(),
+    val controls: UdcpControls = UdcpControls(),
+)
+
+data class UdcpDeviceState(
+    val channel: String = "",
+    val ts: Long = 0L,
+    val deviceClass: String? = null,
+    val irMode: String? = null,
+    val frontLed: String? = null,
+    val floodlight: Boolean? = null,
+    val siren: Boolean? = null,
+    val aiDetect: Boolean? = null,
+    val speakIp: Boolean? = null,
+    val bleSetup: Boolean? = null,
+    val batteryPct: Int? = null,
+    val charging: Boolean? = null,
+    val wifiRssi: Int? = null,
+    val lteRssi: Int? = null,
+    val lteCarrier: String? = null,
+    val storagePct: Int? = null,
+    val uptimeSec: Long? = null,
+)
+
+data class UdcpCtrlResult(
+    val reqId: String = "",
+    val channel: String = "",
+    val action: String = "",
+    val ok: Boolean = false,
+    val error: String = "",
+    val msg: String = "",
+    val state: UdcpDeviceState? = null,
+)
+
+data class UdcpCamEvent(
+    val id: String = "",
+    val ts: Long = 0L,
+    val iso: String = "",
+    val channel: String = "",
+    val event: String = "",
+    val detail: String = "",
+    val clipHint: String = "",
+)
+
+object UdcpProtocol {
+    const val PROTO_VERSION = "udcp/1"
+
+    private fun parseStrList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i, "").trim()
+            if (v.isNotEmpty()) out.add(v)
+        }
+        return out
+    }
+
+    fun parseDeviceCaps(msg: JSONObject): UdcpDeviceCaps {
+        val c = msg.optJSONObject("controls") ?: JSONObject()
+        return UdcpDeviceCaps(
+            proto = msg.optString("proto", PROTO_VERSION),
+            channel = msg.optString("channel", "").trim(),
+            deviceClass = msg.optString("device_class", "camera").trim().lowercase(Locale.US),
+            platform = msg.optString("platform", "").trim(),
+            model = msg.optString("model", "").trim(),
+            firmware = msg.optString("firmware", "").trim(),
+            features = parseStrList(msg.optJSONArray("features")),
+            controls = UdcpControls(
+                chime = c.optBoolean("chime", false),
+                siren = c.optBoolean("siren", false),
+                floodlight = c.optBoolean("floodlight", false),
+                irMode = parseStrList(c.optJSONArray("ir_mode")),
+                frontLed = parseStrList(c.optJSONArray("front_led")),
+                aiDetect = c.optBoolean("ai_detect", false),
+                speakIp = c.optBoolean("speak_ip", false),
+                ptz = c.optBoolean("ptz", false),
+                talk = c.optBoolean("talk", false),
+                bleSetup = c.optBoolean("ble_setup", false),
+                snapshot = c.optBoolean("snapshot", false),
+                otaStatus = c.optBoolean("ota_status", false),
+                reboot = c.optBoolean("reboot", false),
+                factoryReset = c.optBoolean("factory_reset", false),
+            ),
+        )
+    }
+
+    fun parseDeviceState(msg: JSONObject): UdcpDeviceState = UdcpDeviceState(
+        channel = msg.optString("channel", "").trim(),
+        ts = msg.optLong("ts", 0L),
+        deviceClass = msg.optString("device_class", "").ifBlank { null },
+        irMode = msg.optString("ir_mode", "").ifBlank { null },
+        frontLed = msg.optString("front_led", "").ifBlank { null },
+        floodlight = if (msg.has("floodlight") && !msg.isNull("floodlight")) msg.optBoolean("floodlight") else null,
+        siren = if (msg.has("siren") && !msg.isNull("siren")) msg.optBoolean("siren") else null,
+        aiDetect = if (msg.has("ai_detect") && !msg.isNull("ai_detect")) msg.optBoolean("ai_detect") else null,
+        speakIp = if (msg.has("speak_ip") && !msg.isNull("speak_ip")) msg.optBoolean("speak_ip") else null,
+        bleSetup = if (msg.has("ble_setup") && !msg.isNull("ble_setup")) msg.optBoolean("ble_setup") else null,
+        batteryPct = if (msg.has("battery_pct") && !msg.isNull("battery_pct")) msg.optInt("battery_pct") else null,
+        charging = if (msg.has("charging") && !msg.isNull("charging")) msg.optBoolean("charging") else null,
+        wifiRssi = if (msg.has("wifi_rssi") && !msg.isNull("wifi_rssi")) msg.optInt("wifi_rssi") else null,
+        lteRssi = if (msg.has("lte_rssi") && !msg.isNull("lte_rssi")) msg.optInt("lte_rssi") else null,
+        lteCarrier = msg.optString("lte_carrier", "").ifBlank { null },
+        storagePct = if (msg.has("storage_pct") && !msg.isNull("storage_pct")) msg.optInt("storage_pct") else null,
+        uptimeSec = if (msg.has("uptime_sec") && !msg.isNull("uptime_sec")) msg.optLong("uptime_sec") else null,
+    )
+
+    fun parseCtrlResult(msg: JSONObject): UdcpCtrlResult = UdcpCtrlResult(
+        reqId = msg.optString("req_id", ""),
+        channel = msg.optString("channel", "").trim(),
+        action = msg.optString("action", ""),
+        ok = msg.optBoolean("ok", false),
+        error = msg.optString("error", ""),
+        msg = msg.optString("msg", ""),
+        state = msg.optJSONObject("state")?.let { parseDeviceState(it) },
+    )
+
+    fun parseCamEvent(msg: JSONObject): UdcpCamEvent = UdcpCamEvent(
+        id = msg.optString("id", ""),
+        ts = msg.optLong("ts", 0L),
+        iso = msg.optString("iso", ""),
+        channel = msg.optString("channel", "").trim(),
+        event = msg.optString("event", "").trim(),
+        detail = msg.optString("detail", "").trim(),
+        clipHint = msg.optString("clip_hint", "").trim(),
+    )
+
+    fun buildCtrlCommandJson(
+        action: String,
+        reqId: String,
+        channel: String = "",
+        params: Map<String, Any> = emptyMap(),
+    ): JSONObject {
+        val obj = JSONObject()
+            .put("type", "device_ctrl")
+            .put("req_id", reqId)
+            .put("action", action)
+        if (channel.isNotBlank()) obj.put("channel", channel)
+        val p = JSONObject()
+        for ((k, v) in params) p.put(k, v)
+        obj.put("params", p)
+        return obj
+    }
+
+    fun deviceClassLabel(deviceClass: String): String = when (deviceClass.lowercase(Locale.US)) {
+        "doorbell" -> "Doorbell"
+        "lightbulb" -> "4G Bulb"
+        "nvr" -> "NVR Hub"
+        else -> "Camera"
+    }
+
+    fun friendlyError(error: String, fallbackMsg: String = ""): String = when (error) {
+        "ctrl_forbidden" -> "Control permission not enabled on this share"
+        "owner_only" -> "Owner permission required"
+        "ctrl_unsupported" -> "Control not supported on this device"
+        "confirm_required" -> "Explicit RESET confirmation required"
+        "channel_not_allowed" -> "Channel not permitted on this share"
+        "rate_limited" -> "Too fast — control rate limited"
+        "publisher_offline" -> "Device is currently offline"
+        "camera_unreachable" -> "Device did not respond"
+        else -> fallbackMsg.ifBlank { "Control failed" }
     }
 }

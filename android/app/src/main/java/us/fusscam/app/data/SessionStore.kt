@@ -6,80 +6,177 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
+import us.fusscam.app.BuildConfig
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 
 class SessionStore(context: Context) {
-    private val prefs: SharedPreferences = createPrefs(context)
+    private val appContext = context.applicationContext
+    private val securePrefs: SharedPreferences? = createEncryptedPrefs(appContext)
+    private val uiPrefs: SharedPreferences =
+        appContext.getSharedPreferences("fusscam_ui_prefs", Context.MODE_PRIVATE)
 
-    private fun createPrefs(context: Context): SharedPreferences {
-        return try {
+    // RAM-only fallback for secrets when Android Keystore is unavailable — never written to plaintext disk.
+    private val memorySecrets = ConcurrentHashMap<String, String>()
+
+    val isSecureStorageAvailable: Boolean
+        get() = securePrefs != null
+
+    init {
+        // Always remove any legacy plaintext fallback file from earlier builds.
+        runCatching { appContext.deleteSharedPreferences(LEGACY_FALLBACK_PREFS) }
+    }
+
+    private fun createEncryptedPrefs(context: Context): SharedPreferences? {
+        fun open(): SharedPreferences {
             val masterKey = MasterKey.Builder(context)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
-            EncryptedSharedPreferences.create(
+            return EncryptedSharedPreferences.create(
                 context,
-                "fusscam_secure_prefs",
+                SECURE_PREFS_NAME,
                 masterKey,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
+        }
+        return try {
+            open()
         } catch (_: Throwable) {
-            // Graceful fallback for Fire OS devices with legacy keystore quirks
-            context.getSharedPreferences("fusscam_prefs_fallback", Context.MODE_PRIVATE)
+            // Attempt one clean reset of a corrupted EncryptedSharedPreferences file before falling back to RAM-only.
+            runCatching { context.deleteSharedPreferences(SECURE_PREFS_NAME) }
+            runCatching { open() }.getOrNull()
         }
     }
 
+    private fun getSecret(key: String): String {
+        val sp = securePrefs
+        return if (sp != null) {
+            sp.getString(key, "") ?: ""
+        } else {
+            memorySecrets[key] ?: ""
+        }
+    }
+
+    private fun putSecret(key: String, value: String) {
+        val sp = securePrefs
+        if (sp != null) {
+            sp.edit().putString(key, value).apply()
+        } else {
+            if (value.isEmpty()) memorySecrets.remove(key) else memorySecrets[key] = value
+        }
+    }
+
+    private fun removeSecret(key: String) {
+        securePrefs?.edit()?.remove(key)?.apply()
+        memorySecrets.remove(key)
+    }
+
     var token: String
-        get() = prefs.getString("token", "") ?: ""
-        set(value) = prefs.edit().putString("token", value).apply()
+        get() = getSecret("token")
+        set(value) = putSecret("token", value)
 
     var userHash: String
-        get() = prefs.getString("user_hash", "") ?: ""
-        set(value) = prefs.edit().putString("user_hash", value).apply()
+        get() = getSecret("user_hash")
+        set(value) = putSecret("user_hash", value)
 
     var emailHint: String
-        get() = prefs.getString("email_hint", "") ?: ""
-        set(value) = prefs.edit().putString("email_hint", value).apply()
+        get() = getSecret("email_hint")
+        set(value) = putSecret("email_hint", value)
 
     var serverUrl: String
-        get() = prefs.getString("server_url", DEFAULT_SERVER) ?: DEFAULT_SERVER
-        set(value) = prefs.edit().putString("server_url", value.trim().trimEnd('/')).apply()
+        get() {
+            val stored = securePrefs?.getString("server_url", null)
+                ?: uiPrefs.getString("server_url", null)
+                ?: DEFAULT_SERVER
+            val cleaned = stored.trim().trimEnd('/')
+            return if (WallStateLogic.isValidServerUrl(cleaned, allowHttpForDebug = BuildConfig.DEBUG)) {
+                cleaned
+            } else {
+                DEFAULT_SERVER
+            }
+        }
+        set(value) {
+            val cleaned = value.trim().trimEnd('/')
+            require(WallStateLogic.isValidServerUrl(cleaned, allowHttpForDebug = BuildConfig.DEBUG)) {
+                "Server URL must use https://"
+            }
+            uiPrefs.edit().putString("server_url", cleaned).apply()
+            securePrefs?.edit()?.putString("server_url", cleaned)?.apply()
+        }
 
     var aspectMode: AspectMode
-        get() = runCatching { AspectMode.valueOf(prefs.getString("aspect_mode", "FIT") ?: "FIT") }
-            .getOrDefault(AspectMode.FIT)
-        set(value) = prefs.edit().putString("aspect_mode", value.name).apply()
+        get() {
+            val raw = uiPrefs.getString("aspect_mode", null)
+                ?: securePrefs?.getString("aspect_mode", null)
+                ?: "FIT"
+            return runCatching { AspectMode.valueOf(raw) }.getOrDefault(AspectMode.FIT)
+        }
+        set(value) {
+            uiPrefs.edit().putString("aspect_mode", value.name).apply()
+        }
 
     var wallLayout: WallLayout
-        get() = runCatching { WallLayout.valueOf(prefs.getString("wall_layout", "QUAD") ?: "QUAD") }
-            .getOrDefault(WallLayout.QUAD)
-        set(value) = prefs.edit().putString("wall_layout", value.name).apply()
+        get() {
+            val raw = uiPrefs.getString("wall_layout", null)
+                ?: securePrefs?.getString("wall_layout", null)
+                ?: "QUAD"
+            return runCatching { WallLayout.valueOf(raw) }.getOrDefault(WallLayout.QUAD)
+        }
+        set(value) {
+            uiPrefs.edit().putString("wall_layout", value.name).apply()
+        }
 
     var themeMode: String
-        get() = prefs.getString("theme_mode", "system") ?: "system"
-        set(value) = prefs.edit().putString("theme_mode", value).apply()
+        get() = uiPrefs.getString("theme_mode", null)
+            ?: securePrefs?.getString("theme_mode", null)
+            ?: "system"
+        set(value) {
+            uiPrefs.edit().putString("theme_mode", value).apply()
+        }
+
+    /**
+     * Returns a persistent, non-PII random 32-hex device fingerprint for v1.1.0 Email OTP risk scoring.
+     */
+    @Synchronized
+    fun getOrCreateDeviceFp(): String {
+        val existing = securePrefs?.getString("device_fp", null)
+            ?: uiPrefs.getString("device_fp", null)
+            ?: ""
+        if (FP_HEX_REGEX.matches(existing)) return existing
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        val fp = bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        if (securePrefs != null) {
+            securePrefs.edit().putString("device_fp", fp).apply()
+        } else {
+            uiPrefs.edit().putString("device_fp", fp).apply()
+        }
+        return fp
+    }
 
     fun clearSession() {
-        prefs.edit()
-            .remove("token")
-            .remove("user_hash")
-            .remove("email_hint")
-            .apply()
+        removeSecret("token")
+        removeSecret("user_hash")
+        removeSecret("email_hint")
     }
 
     fun loadLanProfiles(): List<LanRtspProfile> {
-        val raw = prefs.getString("lan_profiles_json", "") ?: ""
+        val raw = getSecret("lan_profiles_json")
         if (raw.isBlank()) return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val sub = o.optString("subUrl", "").trim()
-                if (sub.isEmpty()) return@mapNotNull null
+                val main = o.optString("mainUrl", "").trim()
+                if (!WallStateLogic.isValidRtspUrl(sub)) return@mapNotNull null
+                val safeMain = if (WallStateLogic.isValidRtspUrl(main, allowEmpty = true)) main else ""
                 LanRtspProfile(
                     id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
-                    name = o.optString("name", "LAN Camera"),
+                    name = o.optString("name", "LAN Camera").trim().ifBlank { "LAN Camera" },
                     subUrl = sub,
-                    mainUrl = o.optString("mainUrl", ""),
+                    mainUrl = safeMain,
                     transport = if (o.optString("transport") == "UDP") RtspTransport.UDP else RtspTransport.TCP,
                     enabledOnWall = o.optBoolean("enabledOnWall", true),
                 )
@@ -90,20 +187,27 @@ class SessionStore(context: Context) {
     fun saveLanProfiles(list: List<LanRtspProfile>) {
         val arr = JSONArray()
         for (p in list) {
+            val sub = p.subUrl.trim()
+            val main = p.mainUrl.trim()
+            if (!WallStateLogic.isValidRtspUrl(sub)) continue
+            if (!WallStateLogic.isValidRtspUrl(main, allowEmpty = true)) continue
             arr.put(
                 JSONObject()
                     .put("id", p.id)
-                    .put("name", p.name)
-                    .put("subUrl", p.subUrl)
-                    .put("mainUrl", p.mainUrl)
+                    .put("name", p.name.trim())
+                    .put("subUrl", sub)
+                    .put("mainUrl", main)
                     .put("transport", p.transport.name)
                     .put("enabledOnWall", p.enabledOnWall)
             )
         }
-        prefs.edit().putString("lan_profiles_json", arr.toString()).apply()
+        putSecret("lan_profiles_json", arr.toString())
     }
 
     companion object {
         const val DEFAULT_SERVER = "https://fuss-cam.us"
+        private const val SECURE_PREFS_NAME = "fusscam_secure_prefs"
+        private const val LEGACY_FALLBACK_PREFS = "fusscam_prefs_fallback"
+        private val FP_HEX_REGEX = Regex("^[0-9a-f]{32}$")
     }
 }

@@ -1,5 +1,6 @@
 package us.fusscam.app.ui
 
+import android.view.View
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -9,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,17 +25,21 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.ControlCamera
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,7 +50,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,6 +79,7 @@ import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import us.fusscam.app.data.AspectMode
 import us.fusscam.app.data.FussCamApi
+import us.fusscam.app.data.RecProtocol
 import us.fusscam.app.data.WallLayout
 import us.fusscam.app.data.WallSource
 import us.fusscam.app.player.RtspTilePlayer
@@ -92,6 +104,7 @@ fun WallPlayerScreen(
     startImmersive: Boolean = false,
     onAspectChanged: (AspectMode) -> Unit,
     onLayoutChanged: (WallLayout) -> Unit,
+    onUnauthorized: () -> Unit = {},
     onExit: () -> Unit,
 ) {
     var layout by remember { mutableStateOf(if (sources.size <= 1) WallLayout.SINGLE else initialLayout) }
@@ -102,12 +115,16 @@ fun WallPlayerScreen(
     var muted by remember { mutableStateOf(true) }
     var reconnectNonce by remember { mutableIntStateOf(0) }
     var lifecycleActive by remember { mutableStateOf(true) }
+    var ptzOpen by remember { mutableStateOf(false) }
+    var activeTilePtzAvailable by remember { mutableStateOf(false) }
+    var timelineOpen by remember { mutableStateOf(false) }
+    var activeTileRecAvailable by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> lifecycleActive = true
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> lifecycleActive = true
                 Lifecycle.Event.ON_STOP -> lifecycleActive = false
                 else -> {}
             }
@@ -121,12 +138,18 @@ fun WallPlayerScreen(
         keepScreenOn = lifecycleActive && sources.isNotEmpty(),
     )
 
-    // Layered Back navigation: exit immersive -> unfocus tile to wall -> exit player
+    // Layered Back navigation: exit immersive -> close Timeline -> close PTZ -> unfocus tile to wall -> exit player
     BackHandler {
         when {
             immersive -> {
                 immersive = false
                 showOverlay = true
+            }
+            timelineOpen -> {
+                timelineOpen = false
+            }
+            ptzOpen -> {
+                ptzOpen = false
             }
             focusedId != null && sources.size > 1 -> {
                 focusedId = null
@@ -145,6 +168,15 @@ fun WallPlayerScreen(
     }
     val effectiveCols = if (focusedId != null || visibleSources.size <= 1) 1 else layout.cols
     val isSingleView = visibleSources.size <= 1
+    val singleSourceId = if (isSingleView) visibleSources.firstOrNull()?.id else null
+    LaunchedEffect(singleSourceId) {
+        ptzOpen = false
+        timelineOpen = false
+        if (singleSourceId == null || visibleSources.firstOrNull() !is WallSource.CloudWebRtc) {
+            activeTilePtzAvailable = false
+            activeTileRecAvailable = false
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -208,6 +240,46 @@ fun WallPlayerScreen(
                             }
                             Spacer(Modifier.width(6.dp))
                         }
+                        if (isSingleView && activeTileRecAvailable) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val next = !timelineOpen
+                                    timelineOpen = next
+                                    if (next) ptzOpen = false
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = if (timelineOpen) AppleBlueDark else Color(0xFF252A3A),
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Timeline", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        if (isSingleView && activeTilePtzAvailable) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val next = !ptzOpen
+                                    ptzOpen = next
+                                    if (next) timelineOpen = false
+                                },
+                                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = if (ptzOpen) AppleBlueDark else Color(0xFF252A3A),
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Icon(Icons.Default.ControlCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("PTZ", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Spacer(Modifier.width(4.dp))
+                        }
                         IconButton(onClick = {
                             val next = if (aspectMode == AspectMode.FIT) AspectMode.FILL else AspectMode.FIT
                             aspectMode = next
@@ -256,38 +328,60 @@ fun WallPlayerScreen(
                                 .fillMaxWidth()
                         ) {
                             for (src in rowItems) {
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxSize()
-                                        .border(0.5.dp, Color(0xFF232836))
-                                        .clickable {
-                                            if (immersive) {
-                                                showOverlay = !showOverlay
-                                            } else if (sources.size > 1 && focusedId == null) {
-                                                focusedId = src.id
-                                            } else {
-                                                showOverlay = !showOverlay
+                                key(src.id) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxSize()
+                                            .border(0.5.dp, Color(0xFF232836))
+                                            .clickable {
+                                                if (immersive) {
+                                                    showOverlay = !showOverlay
+                                                } else if (sources.size > 1 && focusedId == null) {
+                                                    focusedId = src.id
+                                                } else {
+                                                    showOverlay = !showOverlay
+                                                }
                                             }
+                                    ) {
+                                        when (src) {
+                                            is WallSource.CloudWebRtc -> CloudWebRtcTile(
+                                                api = api,
+                                                source = src,
+                                                active = lifecycleActive,
+                                                preferHd = isSingleView,
+                                                aspectMode = aspectMode,
+                                                muted = muted || !isSingleView,
+                                                reconnectNonce = reconnectNonce,
+                                                showChannelBar = isSingleView && (!immersive || showOverlay),
+                                                isSingleView = isSingleView,
+                                                ptzOpen = ptzOpen && isSingleView,
+                                                onPtzOpenChange = { open ->
+                                                    ptzOpen = open
+                                                    if (open) timelineOpen = false
+                                                },
+                                                onPtzAvailabilityChanged = { available ->
+                                                    if (isSingleView) activeTilePtzAvailable = available
+                                                },
+                                                timelineOpen = timelineOpen && isSingleView,
+                                                onTimelineOpenChange = { open ->
+                                                    timelineOpen = open
+                                                    if (open) ptzOpen = false
+                                                },
+                                                onRecAvailabilityChanged = { available ->
+                                                    if (isSingleView) activeTileRecAvailable = available
+                                                },
+                                                onUnauthorized = onUnauthorized,
+                                            )
+                                            is WallSource.LocalRtsp -> LocalRtspTile(
+                                                source = src,
+                                                active = lifecycleActive,
+                                                preferHd = isSingleView,
+                                                aspectMode = aspectMode,
+                                                muted = muted || !isSingleView,
+                                                reconnectNonce = reconnectNonce,
+                                            )
                                         }
-                                ) {
-                                    when (src) {
-                                        is WallSource.CloudWebRtc -> CloudWebRtcTile(
-                                            api = api,
-                                            source = src,
-                                            preferHd = isSingleView,
-                                            aspectMode = aspectMode,
-                                            muted = muted || !isSingleView,
-                                            reconnectNonce = reconnectNonce,
-                                            showChannelBar = isSingleView && (!immersive || showOverlay),
-                                        )
-                                        is WallSource.LocalRtsp -> LocalRtspTile(
-                                            source = src,
-                                            preferHd = isSingleView,
-                                            aspectMode = aspectMode,
-                                            muted = muted || !isSingleView,
-                                            reconnectNonce = reconnectNonce,
-                                        )
                                     }
                                 }
                             }
@@ -324,6 +418,32 @@ fun WallPlayerScreen(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (isSingleView && activeTileRecAvailable) {
+                                AppleGlassPillButton(
+                                    onClick = {
+                                        val next = !timelineOpen
+                                        timelineOpen = next
+                                        if (next) ptzOpen = false
+                                    },
+                                    tint = if (timelineOpen) AppleBlueDark else Color.White,
+                                ) {
+                                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Text("Timeline", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (isSingleView && activeTilePtzAvailable) {
+                                AppleGlassPillButton(
+                                    onClick = {
+                                        val next = !ptzOpen
+                                        ptzOpen = next
+                                        if (next) timelineOpen = false
+                                    },
+                                    tint = if (ptzOpen) AppleBlueDark else Color.White,
+                                ) {
+                                    Icon(Icons.Default.ControlCamera, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Text("PTZ", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                             if (sources.size > 1) {
                                 AppleGlassPillButton(
                                     onClick = {
@@ -381,15 +501,34 @@ fun WallPlayerScreen(
     }
 }
 
+private data class VideoPaneRenderArgs(
+    val aspectMode: AspectMode,
+    val tileState: us.fusscam.app.player.WebRtcTileState,
+    val showChannels: Boolean,
+    val muted: Boolean,
+    val playbackSpeed: Float,
+    val clipPaused: Boolean,
+    val playheadEpochMs: Long?,
+)
+
 @Composable
 private fun CloudWebRtcTile(
     api: FussCamApi,
     source: WallSource.CloudWebRtc,
+    active: Boolean,
     preferHd: Boolean,
     aspectMode: AspectMode,
     muted: Boolean,
     reconnectNonce: Int,
     showChannelBar: Boolean,
+    isSingleView: Boolean,
+    ptzOpen: Boolean,
+    onPtzOpenChange: (Boolean) -> Unit,
+    onPtzAvailabilityChanged: (Boolean) -> Unit,
+    timelineOpen: Boolean,
+    onTimelineOpenChange: (Boolean) -> Unit,
+    onRecAvailabilityChanged: (Boolean) -> Unit,
+    onUnauthorized: () -> Unit,
 ) {
     val context = LocalContext.current
     val client = remember(source.id) {
@@ -397,122 +536,446 @@ private fun CloudWebRtcTile(
             context = context,
             api = api,
             camera = source.camera,
-            preferHd = preferHd,
+            initialPreferHd = preferHd,
             initialChannel = source.initialChannel,
             initialMuted = muted,
+            onUnauthorized = onUnauthorized,
         )
     }
     val tileState by client.state.collectAsState()
+    val effectivePtzCaps = tileState.effectivePtzCaps
+    val ptzAvailable = isSingleView && source.camera.canPtz && effectivePtzCaps.supported
+    val recAvailable = isSingleView && source.camera.canAccessRecordings
+
+    var playbackSpeed by remember(source.id) { mutableFloatStateOf(1f) }
+    var clipPaused by remember(source.id) { mutableStateOf(false) }
+    var clipPlayOffsetMs by remember(source.id) { mutableLongStateOf(0L) }
+    var lastRequestedEpochMs by remember(source.id) { mutableStateOf<Long?>(null) }
+    var lastSharedExportSeq by remember(source.id) { mutableLongStateOf(0L) }
+
+    val recState = tileState.recState
+    val playheadEpochMs = remember(recState.activeClipStartEpochMs, clipPlayOffsetMs, lastRequestedEpochMs) {
+        val base = recState.activeClipStartEpochMs ?: lastRequestedEpochMs
+        if (base != null) base + clipPlayOffsetMs else null
+    }
+
+    fun startRecordingAt(targetEpochMs: Long, durationSec: Double = RecProtocol.DEFAULT_PLAY_DURATION_SEC) {
+        lastRequestedEpochMs = targetEpochMs
+        clipPlayOffsetMs = 0L
+        clipPaused = false
+        client.playRecording(
+            startIso = RecProtocol.formatIso8601Utc(targetEpochMs),
+            durationSec = durationSec,
+            withAudio = true,
+            download = false,
+        )
+    }
+
+    fun advanceToNextSegment() {
+        val currentStart = recState.activeClipStartEpochMs ?: lastRequestedEpochMs ?: return
+        val durSec = if (recState.activeClipDurationSec > 0.0) recState.activeClipDurationSec else RecProtocol.DEFAULT_PLAY_DURATION_SEC
+        val nextStartMs = currentStart + (durSec * 1000.0).toLong()
+        val allowedSpans = RecProtocol.filterSpansForWindow(recState.spans, source.camera.recWindow)
+        val coveringOrNext = allowedSpans.firstOrNull { nextStartMs >= it.startEpochMs && nextStartMs < it.endEpochMs }
+            ?: allowedSpans.firstOrNull { it.startEpochMs >= nextStartMs }
+        if (coveringOrNext != null) {
+            val targetMs = if (nextStartMs >= coveringOrNext.startEpochMs && nextStartMs < coveringOrNext.endEpochMs) {
+                nextStartMs
+            } else {
+                coveringOrNext.startEpochMs
+            }
+            startRecordingAt(targetMs, durationSec = RecProtocol.AUTO_ADVANCE_DURATION_SEC)
+        } else {
+            clipPaused = true
+        }
+    }
 
     DisposableEffect(client) {
-        client.start()
-        onDispose { client.close() }
-    }
-    LaunchedEffect(muted) { client.setMuted(muted) }
-    LaunchedEffect(reconnectNonce) {
-        if (reconnectNonce > 0) client.start()
-    }
-
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                SurfaceViewRenderer(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    init(WebRtcRuntime.eglContext(ctx), null)
-                    setEnableHardwareScaler(true)
-                    setMirror(false)
-                    setScalingType(
-                        if (aspectMode == AspectMode.FILL) RendererCommon.ScalingType.SCALE_ASPECT_FILL
-                        else RendererCommon.ScalingType.SCALE_ASPECT_FIT
-                    )
-                    client.attachSink(this)
-                }
-            },
-            update = { view ->
-                view.setScalingType(
-                    if (aspectMode == AspectMode.FILL) RendererCommon.ScalingType.SCALE_ASPECT_FILL
-                    else RendererCommon.ScalingType.SCALE_ASPECT_FIT
-                )
-            },
-            onRelease = { view ->
-                client.attachSink(null)
-                runCatching { view.release() }
-            },
-        )
-
-        // Bottom HUD: Camera label, transport badge, live FPS/resolution/kbps
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .background(Color(0x99000000))
-                .padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = buildString {
-                    append(source.title)
-                    if (tileState.activeChannel.isNotBlank()) append(" · ${tileState.activeChannel}")
-                },
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = listOf(tileState.transportBadge, tileState.statsBadge.ifBlank { tileState.status })
-                    .filter { it.isNotBlank() }
-                    .joinToString(" · "),
-                color = if (tileState.connected) AppleGreen else Color(0xFFFFD60A),
-                fontSize = 11.sp,
-                maxLines = 1,
-            )
+        onDispose {
+            onPtzAvailabilityChanged(false)
+            onRecAvailabilityChanged(false)
+            client.close()
         }
+    }
+    LaunchedEffect(active) {
+        if (active) {
+            client.resume()
+        } else {
+            client.pause()
+        }
+    }
+    LaunchedEffect(preferHd) {
+        client.updatePreferHd(preferHd)
+    }
+    // Mute live WebRTC audio while recorded clip playback is active so streams never mix
+    LaunchedEffect(muted, recState.isPlayingRecording) {
+        client.setMuted(muted || recState.isPlayingRecording)
+    }
+    LaunchedEffect(reconnectNonce) {
+        if (reconnectNonce > 0 && active) client.start()
+    }
+    LaunchedEffect(ptzAvailable, isSingleView) {
+        if (isSingleView) {
+            onPtzAvailabilityChanged(ptzAvailable)
+            if (!ptzAvailable && ptzOpen) {
+                onPtzOpenChange(false)
+            }
+        }
+    }
+    LaunchedEffect(recAvailable, isSingleView) {
+        if (isSingleView) {
+            onRecAvailabilityChanged(recAvailable)
+            if (!recAvailable && timelineOpen) {
+                client.stopRecordingPlayback()
+                onTimelineOpenChange(false)
+            }
+        }
+    }
+    LaunchedEffect(ptzOpen, ptzAvailable, tileState.activeChannel, tileState.connected, active) {
+        if (ptzOpen && ptzAvailable && active) {
+            client.requestPtzStatus()
+        } else {
+            client.stopPtzMove(forceSendStop = false)
+        }
+    }
+    LaunchedEffect(timelineOpen, recAvailable, tileState.activeChannel, active) {
+        if (timelineOpen && recAvailable && active) {
+            client.requestRecDays()
+        } else if (!timelineOpen && recState.isPlayingRecording) {
+            client.stopRecordingPlayback()
+            clipPaused = false
+            clipPlayOffsetMs = 0L
+        }
+    }
+    LaunchedEffect(tileState.connected) {
+        if (tileState.connected && timelineOpen && recAvailable && active && recState.availableDates.isEmpty()) {
+            client.requestRecDays()
+        }
+    }
+    LaunchedEffect(recState.activeClipSeq) {
+        if (recState.activeClipSeq > 0L) {
+            clipPlayOffsetMs = 0L
+            clipPaused = false
+        }
+    }
+    LaunchedEffect(recState.exportSeq, recState.exportedClipPath) {
+        val path = recState.exportedClipPath
+        if (recState.exportSeq > lastSharedExportSeq && !path.isNullOrBlank()) {
+            lastSharedExportSeq = recState.exportSeq
+            shareExportedClipFile(context, path)
+        }
+    }
 
-        // NVR Multi-Channel Picker Pill Bar (cam1 2560x1920 <-> cam1_sub 960x720)
-        if (showChannelBar && tileState.channels.size > 1) {
-            LazyRow(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 34.dp, start = 8.dp, end = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(tileState.channels) { ch ->
-                    val active = ch.name == tileState.activeChannel
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(if (active) AppleBlue else Color(0xCC1E2330))
-                            .clickable { client.switchChannel(ch.name) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = if (ch.res.isNotBlank()) "${ch.name} · ${ch.res}" else ch.name,
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+    val videoPane = remember(client) {
+        movableContentOf { args: VideoPaneRenderArgs ->
+            val currentState = args.tileState
+            val currentRec = currentState.recState
+            val clipPath = currentRec.activeClipPath
+            val showingRecordedClip = currentRec.isPlayingRecording && !clipPath.isNullOrBlank()
+            val tzOffsetMin = RecProtocol.localTzOffsetMin()
+
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        SurfaceViewRenderer(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            init(WebRtcRuntime.eglContext(ctx), null)
+                            setEnableHardwareScaler(true)
+                            setMirror(false)
+                            setScalingType(
+                                if (args.aspectMode == AspectMode.FILL) RendererCommon.ScalingType.SCALE_ASPECT_FILL
+                                else RendererCommon.ScalingType.SCALE_ASPECT_FIT
+                            )
+                            client.attachSink(this)
+                        }
+                    },
+                    update = { view ->
+                        client.attachSink(view)
+                        view.visibility = if (showingRecordedClip) View.GONE else View.VISIBLE
+                        view.setScalingType(
+                            if (args.aspectMode == AspectMode.FILL) RendererCommon.ScalingType.SCALE_ASPECT_FILL
+                            else RendererCommon.ScalingType.SCALE_ASPECT_FIT
                         )
+                    },
+                    onRelease = { view ->
+                        client.attachSink(null)
+                        runCatching { view.release() }
+                    },
+                )
+
+                // Recorded MP4 Clip Playback via Media3 ExoPlayer
+                if (currentRec.isPlayingRecording && !clipPath.isNullOrBlank()) {
+                    RecordedClipPlayerView(
+                        clipPath = clipPath,
+                        clipSeq = currentRec.activeClipSeq,
+                        aspectMode = args.aspectMode,
+                        muted = args.muted,
+                        playbackSpeed = args.playbackSpeed,
+                        isPaused = args.clipPaused,
+                        onPositionChangedMs = { posMs -> clipPlayOffsetMs = posMs },
+                        onClipEnded = { advanceToNextSegment() },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                // Recording Playback Status Pill (top-left over video stage)
+                if (currentRec.isPlayingRecording) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xCC14161D))
+                            .border(0.5.dp, Color(0x40FFFFFF), RoundedCornerShape(50))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (currentRec.loadingClip) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.8.dp,
+                                color = AppleBlueDark,
+                            )
+                            val progText = if (currentRec.downloadProgressBytes > 0L) {
+                                "Loading clip… ${RecProtocol.formatBytes(currentRec.downloadProgressBytes)}"
+                            } else {
+                                "Loading clip…"
+                            }
+                            Text(progText, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(AppleRedDark)
+                            )
+                            val timeStr = args.playheadEpochMs?.let {
+                                RecProtocol.formatLocalTimeHms(it, tzOffsetMin)
+                            } ?: ""
+                            Text(
+                                text = if (timeStr.isNotBlank()) "REC · $timeStr" else "RECORDING",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+
+                // Bottom HUD: Camera label, transport badge, live FPS/resolution/kbps
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .background(Color(0x99000000))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = buildString {
+                            append(source.title)
+                            if (currentState.activeChannel.isNotBlank()) append(" · ${currentState.activeChannel}")
+                        },
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (currentRec.isPlayingRecording) {
+                            "${currentRec.transportMode.label} · Recording"
+                        } else {
+                            listOf(currentState.transportBadge, currentState.statsBadge.ifBlank { currentState.status })
+                                .filter { it.isNotBlank() }
+                                .joinToString(" · ")
+                        },
+                        color = when {
+                            currentRec.isPlayingRecording -> AppleBlueDark
+                            currentState.connected -> AppleGreen
+                            else -> Color(0xFFFFD60A)
+                        },
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                    )
+                }
+
+                // NVR Multi-Channel Picker Pill Bar
+                if (args.showChannels && currentState.channels.size > 1) {
+                    LazyRow(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 34.dp, start = 8.dp, end = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(currentState.channels) { ch ->
+                            val activeCh = ch.name == currentState.activeChannel
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(if (activeCh) AppleBlue else Color(0xCC1E2330))
+                                    .clickable { client.switchChannel(ch.name) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        append(if (ch.res.isNotBlank()) "${ch.name} · ${ch.res}" else ch.name)
+                                        if (ch.recording) append(" · REC")
+                                        if (ch.ptz && source.camera.canPtz) append(" · PTZ")
+                                    },
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (activeCh) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                currentState.error?.let { err ->
+                    if (!showingRecordedClip) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xCC1C1C1E))
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Text(err, color = Color(0xFFFF6961), fontSize = 13.sp)
+                        }
                     }
                 }
             }
         }
+    }
 
-        tileState.error?.let { err ->
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xCC1C1C1E))
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
-            ) {
-                Text(err, color = Color(0xFFFF6961), fontSize = 13.sp)
+    val showTimelineDock = timelineOpen && recAvailable
+    val showPtzDock = ptzOpen && ptzAvailable && !showTimelineDock
+    val paneArgs = VideoPaneRenderArgs(
+        aspectMode = aspectMode,
+        tileState = tileState,
+        showChannels = showChannelBar && !showTimelineDock,
+        muted = muted,
+        playbackSpeed = playbackSpeed,
+        clipPaused = clipPaused,
+        playheadEpochMs = playheadEpochMs,
+    )
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        val isLandscapeDock = maxWidth >= 600.dp && maxWidth > maxHeight
+        if (isLandscapeDock && showPtzDock) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    videoPane(paneArgs)
+                }
+                PtzControlDock(
+                    caps = effectivePtzCaps,
+                    ptzState = tileState.ptzState,
+                    isOwner = source.camera.isOwner,
+                    isLandscapeDock = true,
+                    onStartMove = { dir, spd -> client.startPtzMove(dir, spd) },
+                    onStopMove = { client.stopPtzMove(forceSendStop = true) },
+                    onStopMoveIfActive = { client.stopPtzMove(forceSendStop = false) },
+                    onHome = { spd -> client.ptzHome(spd) },
+                    onSetHome = { client.ptzSetHome() },
+                    onPresetGoto = { tok, spd -> client.ptzPresetGoto(tok, spd) },
+                    onPresetSet = { tok -> client.ptzPresetSet(tok) },
+                    onPresetRemove = { tok -> client.ptzPresetRemove(tok) },
+                    onCalibrate = { client.ptzCalibrate() },
+                    onCalibrateAbort = { client.ptzCalibrateAbort() },
+                    onClose = { onPtzOpenChange(false) },
+                    modifier = Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {},
+                )
+            }
+        } else {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    videoPane(paneArgs)
+                }
+                if (isFocused && (tileState.effectiveDeviceCaps != null || tileState.liveEvents.isNotEmpty())) {
+                    DeviceControlsBar(
+                        caps = tileState.effectiveDeviceCaps,
+                        state = tileState.effectiveDeviceState,
+                        liveEvents = tileState.liveEvents,
+                        canControl = source.camera.canPtz,
+                        isOwner = source.camera.isOwner,
+                        notice = tileState.ctrlNotice,
+                        noticeIsError = tileState.ctrlNoticeIsError,
+                        onSendControl = { action, params -> client.sendDeviceControl(action, params) },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                if (showTimelineDock) {
+                    TimelineControlDock(
+                        allowedWindow = source.camera.recWindow,
+                        recState = recState,
+                        playheadEpochMs = playheadEpochMs,
+                        playbackSpeed = playbackSpeed,
+                        isPaused = clipPaused,
+                        isCompactLandscape = isLandscapeDock,
+                        onSelectDate = { dateStr -> client.requestRecTimeline(dateStr) },
+                        onRefreshDays = { client.requestRecDays() },
+                        onSeekAndPlay = { targetMs -> startRecordingAt(targetMs) },
+                        onGoLive = {
+                            clipPaused = false
+                            clipPlayOffsetMs = 0L
+                            client.stopRecordingPlayback()
+                        },
+                        onTogglePause = { clipPaused = !clipPaused },
+                        onSpeedChange = { playbackSpeed = it },
+                        onExportClip = { startMs ->
+                            client.playRecording(
+                                startIso = RecProtocol.formatIso8601Utc(startMs),
+                                durationSec = RecProtocol.EXPORT_CLIP_DURATION_SEC,
+                                withAudio = true,
+                                download = true,
+                            )
+                        },
+                        onClose = {
+                            clipPaused = false
+                            clipPlayOffsetMs = 0L
+                            client.stopRecordingPlayback()
+                            onTimelineOpenChange(false)
+                        },
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {},
+                    )
+                } else if (showPtzDock) {
+                    PtzControlDock(
+                        caps = effectivePtzCaps,
+                        ptzState = tileState.ptzState,
+                        isOwner = source.camera.isOwner,
+                        isLandscapeDock = false,
+                        onStartMove = { dir, spd -> client.startPtzMove(dir, spd) },
+                        onStopMove = { client.stopPtzMove(forceSendStop = true) },
+                        onStopMoveIfActive = { client.stopPtzMove(forceSendStop = false) },
+                        onHome = { spd -> client.ptzHome(spd) },
+                        onSetHome = { client.ptzSetHome() },
+                        onPresetGoto = { tok, spd -> client.ptzPresetGoto(tok, spd) },
+                        onPresetSet = { tok -> client.ptzPresetSet(tok) },
+                        onPresetRemove = { tok -> client.ptzPresetRemove(tok) },
+                        onCalibrate = { client.ptzCalibrate() },
+                        onCalibrateAbort = { client.ptzCalibrateAbort() },
+                        onClose = { onPtzOpenChange(false) },
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {},
+                    )
+                }
             }
         }
     }
@@ -522,6 +985,7 @@ private fun CloudWebRtcTile(
 @Composable
 private fun LocalRtspTile(
     source: WallSource.LocalRtsp,
+    active: Boolean,
     preferHd: Boolean,
     aspectMode: AspectMode,
     muted: Boolean,
@@ -541,8 +1005,12 @@ private fun LocalRtspTile(
     DisposableEffect(rtspPlayer) {
         onDispose { rtspPlayer.release() }
     }
-    LaunchedEffect(preferHd, reconnectNonce) {
-        rtspPlayer.start(preferHd)
+    LaunchedEffect(active, preferHd, reconnectNonce) {
+        if (active) {
+            rtspPlayer.start(preferHd)
+        } else {
+            rtspPlayer.pause()
+        }
     }
     LaunchedEffect(muted) {
         rtspPlayer.setMuted(muted)
@@ -567,6 +1035,9 @@ private fun LocalRtspTile(
                 }
             },
             update = { view ->
+                if (view.player !== rtspPlayer.player) {
+                    view.player = rtspPlayer.player
+                }
                 view.resizeMode = if (aspectMode == AspectMode.FILL) {
                     AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 } else {
@@ -604,6 +1075,18 @@ private fun LocalRtspTile(
                 fontSize = 11.sp,
                 maxLines = 1,
             )
+        }
+
+        tileState.error?.let { err ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xCC1C1C1E))
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Text(err, color = Color(0xFFFF6961), fontSize = 13.sp)
+            }
         }
     }
 }
