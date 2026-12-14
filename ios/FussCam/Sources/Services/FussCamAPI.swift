@@ -83,9 +83,12 @@ final class FussCamAPI: ObservableObject {
         return sessionSaved
     }
 
-    /// To be called after anything that writes or clears the saved token.
+    /// To be called after anything that writes the saved token.
     private func sessionChanged() {
-        let saved = !store.token.isEmpty
+        announceSession(saved: !store.token.isEmpty)
+    }
+
+    private func announceSession(saved: Bool) {
         sessionFlagLock.lock()
         let changed = sessionSaved != saved
         sessionSaved = saved
@@ -480,7 +483,9 @@ final class FussCamAPI: ObservableObject {
     func clearLocalSession() {
         signer.delete()
         store.clearSession()
-        sessionChanged()
+        // Not read back from the store: signed out is signed out, even if the Keychain should fail to
+        // forget the token. The root view must never be left waiting on a session nobody wants.
+        announceSession(saved: false)
     }
 
     /// Signs this device out. The server is told first, so it cancels the session and drops this device from

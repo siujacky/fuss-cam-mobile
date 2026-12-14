@@ -126,7 +126,10 @@ struct FussCamApp: App {
                     SessionRestoreView(
                         loading: loadingCams,
                         errorText: cloudLoadError,
-                        onRetry: { refreshCloud() },
+                        onRetry: {
+                            // The screen also asks every 15 seconds; one attempt at a time is enough.
+                            if !loadingCams { refreshCloud() }
+                        },
                         onOfflineLan: { offlineLanMode = true },
                         onSignOut: signOut
                     )

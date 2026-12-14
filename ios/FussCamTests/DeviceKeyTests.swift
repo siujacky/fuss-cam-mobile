@@ -170,9 +170,17 @@ private final class MemoryState: SessionState {
     private let lock = NSLock()
     private var texts: [String: String] = [:]
     private var keyExpiry: Date?
+    private var keepsEverything = false
 
     init(serverUrl: String) {
         self.serverUrl = serverUrl
+    }
+
+    /// Plays a Keychain that fails to delete: from now on `clearSession()` forgets nothing.
+    func refuseToForget() {
+        lock.lock()
+        keepsEverything = true
+        lock.unlock()
     }
 
     private func read(_ name: String) -> String {
@@ -227,9 +235,10 @@ private final class MemoryState: SessionState {
 
     func clearSession() {
         lock.lock()
+        defer { lock.unlock() }
+        if keepsEverything { return }
         texts.removeAll()
         keyExpiry = nil
-        lock.unlock()
     }
 }
 
@@ -948,6 +957,18 @@ final class DeviceKeyTests: XCTestCase {
         XCTAssertTrue(restarted.hasSession)
         await restarted.signOut()
         XCTAssertFalse(restarted.hasSession)
+        XCTAssertEqual(state.token, "")
         restarted.session.invalidateAndCancel()
+
+        // Signing out sticks on screen even if the store should fail to forget the token: the root view
+        // must not be left on the reconnect screen for a session the person has ended.
+        state.token = "t-stuck"
+        state.refuseToForget()
+        let stubborn = FussCamAPI(store: state, signer: signer, configuration: configuration)
+        XCTAssertTrue(stubborn.hasSession)
+        stubborn.clearLocalSession()
+        XCTAssertEqual(state.token, "t-stuck")
+        XCTAssertFalse(stubborn.hasSession)
+        stubborn.session.invalidateAndCancel()
     }
 }
