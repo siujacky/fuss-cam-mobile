@@ -1408,61 +1408,92 @@ object UdcpProtocol {
 
 object AuthProtocol {
     /**
-     * Turns a sign-in error code into text a person can act on.
+     * Turns a sign-in error into a sentence a person can act on, followed by the machine code in
+     * parentheses so the failure can still be traced.
      *
      * [errorCode] is the machine code: the `error` field of a fuss-cam.us reply (for example
      * `missing_form_token`, `otp_invalid`, `ip_rate_limited`) or a client-side code from [FussCamApi].
-     * [fallbackMsg] is the exception's message. For server replies it is that same bare code, so it
-     * is only worth showing when it differs from [errorCode].
+     * [fallbackMsg] is the exception's message. For server replies it only repeats the code.
+     * [statusCode] is the HTTP status, or 0 for an error raised by the app itself.
+     *
+     * The sentences are default wording, grouped by what the server did (see the worker's
+     * `index.ts`, `abuse.ts` and `registry_do.ts`). The wording has not been reviewed by the owner.
      */
-    fun friendlyError(errorCode: String, fallbackMsg: String = ""): String {
+    fun friendlyError(errorCode: String, fallbackMsg: String = "", statusCode: Int = 0): String {
         val code = errorCode.trim().lowercase(Locale.US)
-        // A message that merely repeats the code tells a person nothing; a written sentence does.
-        val written = fallbackMsg.trim().takeIf { it.isNotEmpty() && !it.equals(code, ignoreCase = true) }
-        // Default wording: each branch is one action the person can take. Reword freely.
-        return when {
-            code.startsWith("http_") ->
-                "The Fuss-Cam server returned an error (${code.removePrefix("http_")}). Please try again shortly."
-            written != null -> written
-            code in OUTDATED_APP_CODES ->
+        if (code.isEmpty()) return fallbackMsg.trim().ifEmpty { "Sign-in failed. Please try again." }
+        // Not a sentence if it only repeats the code: "missing_form_token", or "HTTP 502" for http_502.
+        val written = fallbackMsg.trim()
+            .takeIf { it.isNotEmpty() && it.lowercase(Locale.US).replace(' ', '_') != code }
+        val advice = when {
+            code in APP_OUTDATED_CODES ->
                 "This version of Fuss-Cam is out of date. Please update the app, then sign in again."
-            code in TRY_AGAIN_CODES ->
-                "The security check timed out or your network changed. Please try again."
-            code.startsWith("otp_") && code != "otp_cooldown_active" && code != "otp_locked" ->
+            written != null -> return written
+            code in REDO_CHECK_CODES ->
+                "The security check needs to be redone. Please try again."
+            code in WRONG_CODE_CODES ->
                 "That code is wrong or has expired. Use the newest email, or request a new code."
-            code.endsWith("_rate_limited") || code.endsWith("_reached") || code.endsWith("_locked") ||
-                code == "otp_cooldown_active" ->
-                "Too many attempts. Please wait a while before trying again."
-            code.startsWith("domain_") || code in EMAIL_PROBLEM_CODES ->
+            code == "otp_locked" ->
+                "Too many wrong codes. Please request a new code."
+            code == "otp_cooldown_active" ->
+                "A code was just sent to this address. Check your email, or wait a few minutes before asking for another."
+            // The suffix is the meaning here, so a rate limit the server adds later still reads correctly.
+            code.endsWith("_rate_limited") || code == "ip_verify_locked" ->
+                "Too many attempts. Please wait about 15 minutes before trying again."
+            code.endsWith("_daily_limit_reached") ->
+                "Today's sign-in limit has been reached. Please try again tomorrow."
+            code in EMAILS_PAUSED_CODES ->
+                "Sign-in emails are paused right now. Please try again later."
+            code in EMAIL_PROBLEM_CODES ->
                 "That email address can't receive sign-in codes. Check it, or use a different address."
-            code.endsWith("_blocked") || code == "bot_honeypot_triggered" ->
+            code in BLOCKED_CODES ->
                 "Sign-in was blocked by the security check. Try again later or from another network."
-            code.isEmpty() -> "Sign-in failed. Please try again."
+            code.startsWith("http_") || statusCode in 500..599 ->
+                "The Fuss-Cam server had a problem. Please try again shortly."
             // An unknown rejection most likely means the server is newer than this app.
-            else -> "Sign-in was rejected ($code). If this keeps happening, update the app."
+            else -> "Sign-in was rejected. If this keeps happening, update the app."
         }
+        return "$advice (${code.take(MAX_SHOWN_CODE_CHARS)})"
     }
 
-    /** The server expects something this build does not send: only a newer app can fix it. */
-    private val OUTDATED_APP_CODES = setOf(
-        "missing_form_token", "invalid_form_token", "human_verification_required",
-        "anubis_pow_required", "missing_pow_solution",
+    /** A reply can carry anything in its error field; this keeps it from flooding the screen. */
+    private const val MAX_SHOWN_CODE_CHARS = 48
+
+    /**
+     * The server expects something this build does not send, or answered in a shape this build
+     * cannot read (the last two are raised by [FussCamApi] itself): only a newer app can fix it.
+     */
+    private val APP_OUTDATED_CODES = setOf(
+        "missing_form_token", "human_verification_required", "anubis_pow_required", "missing_pow_solution",
+        "invalid_gate", "invalid_verify",
     )
 
-    /** One-off conditions: the token or proof-of-work aged out, or the caller's address changed mid-flow. */
-    private val TRY_AGAIN_CODES = setOf(
+    /** One-off failures of the form token or proof-of-work; a fresh attempt fetches new ones. */
+    private val REDO_CHECK_CODES = setOf(
         "form_token_expired", "form_token_ip_mismatch", "form_token_replayed", "form_submitted_too_fast",
-        "invalid_form_token_signature", "pow_challenge_expired", "pow_ip_mismatch", "pow_difficulty_insufficient",
+        "invalid_form_token", "invalid_form_token_signature",
+        "pow_challenge_expired", "pow_ip_mismatch", "pow_replayed", "pow_difficulty_insufficient",
+        "pow_insufficient_work", "invalid_pow_challenge", "invalid_pow_signature", "invalid_pow_solution",
+    )
+
+    private val WRONG_CODE_CODES = setOf("otp_invalid", "otp_expired", "otp_not_found")
+
+    /** Service-wide switches and email caps: nothing the person did, and nothing they can change. */
+    private val EMAILS_PAUSED_CODES = setOf(
+        "monthly_hard_cap_reached", "global_daily_email_cap_reached", "email_otp_disabled",
     )
 
     private val EMAIL_PROBLEM_CODES = setOf(
         "invalid_email", "invalid_email_domain", "disposable_email_not_allowed",
         "email_domain_no_mx", "email_domain_temporarily_paused",
+        "domain_nxdomain", "domain_no_mx", "domain_null_mx",
     )
+
+    private val BLOCKED_CODES = setOf("automated_client_blocked", "high_risk_blocked", "bot_honeypot_triggered")
 
     /** What the sign-in screen shows for a failure: API errors are translated, anything else keeps its own message. */
     fun describe(err: Throwable, fallback: String): String = when (err) {
-        is ApiException -> friendlyError(err.errorCode, err.message.orEmpty())
+        is ApiException -> friendlyError(err.errorCode, err.message.orEmpty(), err.statusCode)
         else -> err.message ?: fallback
     }
 }

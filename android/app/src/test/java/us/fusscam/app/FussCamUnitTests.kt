@@ -803,43 +803,117 @@ class FussCamUnitTests {
         assertNotEquals("some_future_code", AuthProtocol.friendlyError("some_future_code", "some_future_code"))
     }
 
+    /** A reply from the server: the bare code arrives as both errorCode and message. */
+    private fun serverError(code: String, status: Int = 403): String = AuthProtocol.friendlyError(code, code, status)
+
+    /** The sentence shown for a server reply, without the trailing "(code)". */
+    private fun advice(code: String, status: Int = 403): String = serverError(code, status).substringBeforeLast(" (")
+
     @Test
-    fun authDescribeSendsApiErrorsThroughFriendlyErrorAndKeepsOtherMessages() {
-        assertEquals(
-            AuthProtocol.friendlyError("otp_invalid", "otp_invalid"),
-            AuthProtocol.describe(ApiException(400, "otp_invalid", "otp_invalid"), "Verification failed"),
+    fun authFriendlyErrorTellsAnOutdatedAppToUpdate() {
+        for (code in listOf("missing_form_token", "human_verification_required")) {
+            assertTrue(code, advice(code).contains("out of date", ignoreCase = true))
+        }
+        // Replies the app itself could not make sense of are the same situation, whatever words it had for them.
+        assertTrue(
+            AuthProtocol.friendlyError("missing_form_token", "Failed to obtain security form token")
+                .contains("out of date", ignoreCase = true)
         )
-        assertEquals("timeout", AuthProtocol.describe(java.io.IOException("timeout"), "Failed to send OTP"))
-        assertEquals("Failed to send OTP", AuthProtocol.describe(RuntimeException(), "Failed to send OTP"))
+        assertTrue(
+            AuthProtocol.friendlyError("invalid_gate", "Invalid Anubis gate response")
+                .contains("out of date", ignoreCase = true)
+        )
+        // An unknown code only hints at updating; it is not declared to be an outdated app.
+        val unknown = serverError("some_future_code")
+        assertFalse(unknown.contains("out of date", ignoreCase = true))
+        assertTrue(unknown.contains("update", ignoreCase = true))
+    }
+
+    @Test
+    fun authFriendlyErrorAlwaysKeepsTheServerCodeVisible() {
+        val codes = listOf(
+            "missing_form_token", "form_token_expired", "otp_invalid", "otp_locked", "otp_cooldown_active",
+            "ip_rate_limited", "email_daily_limit_reached", "monthly_hard_cap_reached", "domain_no_mx",
+            "automated_client_blocked", "internal_error", "some_future_code",
+        )
+        for (code in codes) {
+            assertTrue(code, serverError(code).endsWith(" ($code)"))
+            assertTrue(code, advice(code).length > 20)
+        }
+        assertEquals("Sign-in failed. Please try again.", AuthProtocol.friendlyError(""))
+        // A hostile or broken reply must not flood the screen.
+        assertTrue(serverError("x".repeat(5000)).length < 200)
     }
 
     @Test
     fun authFriendlyErrorGroupsServerCodesByWhatThePersonShouldDo() {
-        // Server replies carry the bare code as both errorCode and message.
-        fun server(code: String) = AuthProtocol.friendlyError(code, code)
+        val redo = advice("form_token_expired")
+        assertEquals(redo, advice("pow_ip_mismatch"))
+        assertEquals(redo, advice("pow_replayed", 409))
+        assertTrue(redo.contains("try again", ignoreCase = true))
 
-        val retry = server("form_token_expired")
-        assertEquals(retry, server("pow_ip_mismatch"))
-        assertTrue(retry.contains("try again", ignoreCase = true))
+        val wait = advice("ip_rate_limited", 429)
+        assertEquals(wait, advice("subnet_rate_limited", 429))
+        assertEquals(wait, advice("ip_verify_locked", 429))
+        assertTrue(wait.contains("15 minutes"))
+        assertTrue(advice("email_daily_limit_reached", 429).contains("tomorrow", ignoreCase = true))
 
-        val wait = server("ip_rate_limited")
-        assertEquals(wait, server("email_daily_limit_reached"))
-        assertEquals(wait, server("otp_locked"))
-        assertTrue(wait.contains("wait", ignoreCase = true))
+        val wrongCode = advice("otp_invalid", 401)
+        assertEquals(wrongCode, advice("otp_not_found", 401))
+        assertTrue(wrongCode.contains("wrong or has expired"))
 
-        assertTrue(server("otp_invalid").contains("code", ignoreCase = true))
-        assertTrue(server("domain_no_mx").contains("email", ignoreCase = true))
-        assertTrue(server("automated_client_blocked").contains("blocked", ignoreCase = true))
-        assertTrue(server("http_502").contains("502"))
+        assertTrue(advice("domain_no_mx", 400).contains("email address"))
+        assertTrue(advice("automated_client_blocked").contains("another network"))
     }
 
     @Test
-    fun authFriendlyErrorPrefersAHumanWrittenMessageAndKeepsUnknownCodesTraceable() {
-        val written = "Email delivery failed (send_failed). Please try again later."
-        assertEquals(written, AuthProtocol.friendlyError("send_failed", written))
+    fun authFriendlyErrorGivesAdviceThatFitsWhatTheServerDid() {
+        // After the fifth wrong entry the server deletes the code: waiting cannot help, a new code can.
+        val locked = advice("otp_locked", 429)
+        assertTrue(locked.contains("request a new code", ignoreCase = true))
+        assertFalse(locked.contains("wait", ignoreCase = true))
 
-        val unknown = AuthProtocol.friendlyError("some_future_code", "some_future_code")
-        assertTrue(unknown.contains("some_future_code"))
-        assertTrue(unknown.contains("update", ignoreCase = true))
+        // A code went out moments ago: the person should look for it.
+        assertTrue(advice("otp_cooldown_active", 429).contains("just sent", ignoreCase = true))
+
+        // Service-wide email limits are not the person's doing.
+        val paused = advice("monthly_hard_cap_reached", 429)
+        assertEquals(paused, advice("global_daily_email_cap_reached", 429))
+        assertEquals(paused, advice("email_otp_disabled", 503))
+        assertTrue(paused.contains("paused", ignoreCase = true))
+        assertFalse(paused.contains("Too many", ignoreCase = true))
+
+        // The server failing is not a reason to update the app.
+        val broken = advice("internal_error", 500)
+        assertTrue(broken.contains("server", ignoreCase = true))
+        assertFalse(broken.contains("update", ignoreCase = true))
+    }
+
+    @Test
+    fun authFriendlyErrorPrefersAWrittenMessageOverACodeItCannotImprove() {
+        val delivery = "Email delivery failed (http_429). Please try again later."
+        assertEquals(delivery, AuthProtocol.friendlyError("http_429", delivery, 502))
+        val sendFailed = "Email delivery failed (send_failed). Please try again later."
+        assertEquals(sendFailed, AuthProtocol.friendlyError("send_failed", sendFailed, 502))
+
+        // "HTTP 502" is the client's stand-in for a reply with no JSON body, not a written message.
+        val bare = AuthProtocol.friendlyError("http_502", "HTTP 502", 502)
+        assertTrue(bare.contains("server", ignoreCase = true))
+        assertTrue(bare.endsWith(" (http_502)"))
+    }
+
+    @Test
+    fun authDescribeSendsApiErrorsThroughFriendlyErrorAndKeepsOtherMessages() {
+        assertEquals(
+            AuthProtocol.friendlyError("otp_invalid", "otp_invalid", 401),
+            AuthProtocol.describe(ApiException(401, "otp_invalid", "otp_invalid"), "Verification failed"),
+        )
+        // The HTTP status travels with the error: a 500 reads as a server problem, not as a rejection.
+        val serverDown = AuthProtocol.describe(ApiException(500, "internal_error", "internal_error"), "Failed to send OTP")
+        assertEquals(AuthProtocol.friendlyError("internal_error", "internal_error", 500), serverDown)
+        assertNotEquals(AuthProtocol.friendlyError("internal_error", "internal_error"), serverDown)
+
+        assertEquals("timeout", AuthProtocol.describe(java.io.IOException("timeout"), "Failed to send OTP"))
+        assertEquals("Failed to send OTP", AuthProtocol.describe(RuntimeException(), "Failed to send OTP"))
     }
 }
