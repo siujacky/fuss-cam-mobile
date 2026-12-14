@@ -903,7 +903,7 @@ private fun CloudWebRtcTile(
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     videoPane(paneArgs)
                 }
-                if (isFocused && (tileState.effectiveDeviceCaps != null || tileState.liveEvents.isNotEmpty())) {
+                if (isSingleView && (tileState.effectiveDeviceCaps != null || tileState.liveEvents.isNotEmpty())) {
                     DeviceControlsBar(
                         caps = tileState.effectiveDeviceCaps,
                         state = tileState.effectiveDeviceState,

@@ -346,7 +346,7 @@ class WebRtcCameraClient(
             UdcpProtocol.buildCtrlCommandJson(
                 action = action,
                 reqId = nextPtzReqId(),
-                channel = ch,
+                channel = ch.orEmpty(),
                 params = params,
             )
         }.getOrNull() ?: return false

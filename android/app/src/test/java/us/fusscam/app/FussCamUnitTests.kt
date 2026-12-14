@@ -23,6 +23,7 @@ import us.fusscam.app.data.RecWindow
 import us.fusscam.app.data.RecordingSpan
 import us.fusscam.app.data.ShareDuration
 import us.fusscam.app.data.ShareScope
+import us.fusscam.app.data.UdcpProtocol
 import us.fusscam.app.data.WallStateLogic
 import us.fusscam.app.player.RtspTilePlayer
 import us.fusscam.app.ui.extractYPlaneTight
@@ -782,5 +783,13 @@ class FussCamUnitTests {
         assertEquals("device_ctrl", cmd.getString("type"))
         assertEquals("floodlight", cmd.getString("action"))
         assertTrue(cmd.getJSONObject("params").getBoolean("on"))
+    }
+
+    @Test
+    fun udcpCtrlCommandOmitsChannelWhenBlank() {
+        val noChannel = UdcpProtocol.buildCtrlCommandJson("siren", "r1", "", mapOf("on" to true))
+        assertFalse(noChannel.has("channel"))
+        val withChannel = UdcpProtocol.buildCtrlCommandJson("siren", "r2", "yard")
+        assertEquals("yard", withChannel.getString("channel"))
     }
 }
