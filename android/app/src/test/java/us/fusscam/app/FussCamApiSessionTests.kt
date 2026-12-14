@@ -3,7 +3,9 @@ package us.fusscam.app
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -532,5 +534,53 @@ class FussCamApiSessionTests {
         assertTrue(restarted.hasSession.value)
         runBlocking { restarted.signOut() }
         assertFalse(restarted.hasSession.value)
+    }
+
+    @Test
+    fun theSessionIsAnnouncedOnlyWhenSignInHasFinished() = runBlocking {
+        // The sign-in screen is waiting for verifyEmailOtp. If the root screen heard of the session before that
+        // call returned, it would replace the sign-in screen, which cancels the call, and nobody would be left
+        // to hand the profile over: the app would sit on "Connecting" after every sign-in.
+        val announced = Collections.synchronizedList(ArrayList<Pair<String, Boolean>>())
+        serve { r ->
+            if (r.path != "/v1/auth/email-otp/verify") announced.add(r.path to api.hasSession.value)
+            when (r.path) {
+                "/v1/auth/email-otp/verify" -> json(200, verifyOk)
+                "/v1/auth/device-key/challenge" -> json(200, challengeOk)
+                "/v1/auth/device-key/refresh" -> json(200, refreshOk("t-check"))
+                "/v1/me" -> json(200, meOk)
+                else -> null
+            }
+        }
+        api.verifyEmailOtp("a@b.example", "123456")
+        assertEquals(
+            listOf("/v1/auth/device-key/challenge", "/v1/auth/device-key/refresh", "/v1/me"),
+            synchronized(announced) { announced.map { it.first } },
+        )
+        assertTrue("not announced while sign-in is still running", synchronized(announced) { announced.none { it.second } })
+        assertTrue(api.hasSession.value)
+    }
+
+    @Test
+    fun aSignInCancelledAfterTheServerAcceptedItIsNotLost() = runBlocking {
+        // The code is spent and the session is saved. If the screen goes away now, the root screen must still
+        // learn that there is a session, so that it loads the profile instead of asking for a new code.
+        serve { r ->
+            when (r.path) {
+                "/v1/auth/email-otp/verify" -> json(200, verifyOk)
+                "/v1/auth/device-key/challenge" -> json(200, challengeOk).setHeadersDelay(5, TimeUnit.SECONDS)
+                else -> null
+            }
+        }
+        val signIn = launch(Dispatchers.Default) { runCatching { api.verifyEmailOtp("a@b.example", "123456") } }
+        for (i in 0 until 200) {
+            if (count("/v1/auth/device-key/challenge") > 0) break
+            delay(10)
+        }
+        assertEquals(1, count("/v1/auth/device-key/challenge"))
+        assertFalse(api.hasSession.value)
+        signIn.cancelAndJoin()
+        assertEquals("t-otp", store.token)
+        assertTrue(api.hasSession.value)
     }
 }

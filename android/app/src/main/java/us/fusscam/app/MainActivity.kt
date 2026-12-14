@@ -19,7 +19,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -212,9 +211,8 @@ private fun FussCamRootApp(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (store.token.isNotBlank()) refreshCloud()
-    }
+    // Nothing is loaded from here at start. With a saved session the reconnect screen is the first thing shown,
+    // and it starts the load (SessionRestoreScreen): one place, so the profile is never loaded twice at start.
 
     val wallSources = activeWallSources
     val view = LocalView.current

@@ -511,26 +511,35 @@ class FussCamApi(
         store.token = token
         store.userHash = userHash
         store.emailHint = res.optStringSafe("email_hint", "")
-        sessionChanged()
-        if (offeredKey != null) adoptDeviceKey(res)
-        // The code is spent once the server accepts it. If the profile cannot be loaded right now (timeout, 5xx),
-        // sign-in has still succeeded: failing here would send the person back to verify a code that no longer
-        // exists. The caller reloads the profile (MainActivity.refreshCloud). A rejected token stays an error.
-        return try {
-            getMe()
-        } catch (e: IOException) {
-            if (e is ApiException && e.statusCode == 401) throw e
-            UserProfile(
-                userHash = userHash,
-                emailHint = store.emailHint,
-                isVip = false,
-                isOwner = false,
-                allowTurn = false,
-                allowWsFmp4 = false,
-                dailyMinutesLimit = 0,
-                usedSecToday = 0,
-                remainingSecToday = 0,
-            )
+        // A session is saved from here on, but it is announced (sessionChanged) only when this call ends,
+        // whichever way it ends. The sign-in screen is waiting for this call. Telling the root screen any
+        // earlier would replace that screen, which cancels this very call, and nobody would be left to hand
+        // the profile over. Announcing it even when the call is cancelled or fails means a sign-in the server
+        // accepted is never lost: the root screen then loads the profile itself.
+        try {
+            if (offeredKey != null) adoptDeviceKey(res)
+            // The code is spent once the server accepts it. If the profile cannot be loaded right now (timeout,
+            // 5xx), sign-in has still succeeded: failing here would send the person back to verify a code that
+            // no longer exists. The caller reloads the profile (MainActivity.refreshCloud). A rejected token
+            // stays an error.
+            return try {
+                getMe()
+            } catch (e: IOException) {
+                if (e is ApiException && e.statusCode == 401) throw e
+                UserProfile(
+                    userHash = userHash,
+                    emailHint = store.emailHint,
+                    isVip = false,
+                    isOwner = false,
+                    allowTurn = false,
+                    allowWsFmp4 = false,
+                    dailyMinutesLimit = 0,
+                    usedSecToday = 0,
+                    remainingSecToday = 0,
+                )
+            }
+        } finally {
+            sessionChanged()
         }
     }
 

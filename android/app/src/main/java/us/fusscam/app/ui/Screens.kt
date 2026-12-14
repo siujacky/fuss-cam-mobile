@@ -1379,6 +1379,11 @@ fun SessionRestoreScreen(
     onSignOut: () -> Unit,
 ) {
     val p = LocalApplePalette.current
+    // This screen never just sits there. If nothing is being loaded when it appears, it starts the load itself:
+    // at app start, and whenever a session was saved without anybody loading the profile afterwards.
+    LaunchedEffect(Unit) {
+        if (!loading && error == null) onRetry()
+    }
     LaunchedEffect(error != null) {
         if (error != null) {
             while (true) {
