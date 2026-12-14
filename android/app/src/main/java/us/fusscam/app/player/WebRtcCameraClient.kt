@@ -40,6 +40,7 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
+import us.fusscam.app.data.ApiErrors
 import us.fusscam.app.data.ApiException
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.EffectivePtzCaps
@@ -1026,7 +1027,10 @@ class WebRtcCameraClient(
                     )
                 }
                 val friendly = if (apiErr.statusCode == 403 || apiErr.statusCode == 429) {
-                    "P2P data channel not ready yet — wait for Live connection (or enable VIP Relay)"
+                    // Relay was only the stand-in here: the recording normally travels over the live connection.
+                    // Say what to do, and keep the server's reason for refusing relay visible.
+                    "The live connection is not ready yet, and relay could not be used instead. " +
+                        "Wait for Live, then try again. (${apiErr.errorCode.trim().take(48)})"
                 } else {
                     RecProtocol.friendlyError(apiErr.errorCode, apiErr.message.orEmpty())
                 }
@@ -1593,7 +1597,8 @@ class WebRtcCameraClient(
                                 }
                             }
                             "error" -> {
-                                val errMsg = if (msg.isNull("error")) "Signaling error" else msg.optString("error", "Signaling error")
+                                val errCode = if (msg.isNull("error")) "" else msg.optString("error", "")
+                                val errMsg = if (errCode.isBlank()) "Signaling error" else ApiErrors.friendly(errCode)
                                 _state.value = _state.value.copy(
                                     error = errMsg,
                                     connected = false,
@@ -1626,11 +1631,20 @@ class WebRtcCameraClient(
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         if (closed || paused || webSocket !== ws) return
                         cancelPtzHeartbeatOnly()
+                        // When the server refuses the connection it says why in the reply; a dropped network says nothing.
+                        val refusal = response?.let { r ->
+                            runCatching { JSONObject(r.peekBody(4096).string()).optString("error", "") }.getOrDefault("")
+                        }.orEmpty()
+                        val reason = if (refusal.isNotBlank()) {
+                            ApiErrors.friendly(refusal, statusCode = response?.code ?: 0)
+                        } else {
+                            ApiErrors.describe(t, "The connection to the camera failed")
+                        }
                         _state.update {
                             it.copy(
                                 status = "Signal offline",
                                 connected = false,
-                                error = t.message ?: "WebSocket failed",
+                                error = reason,
                             )
                         }
                     }
@@ -1650,7 +1664,7 @@ class WebRtcCameraClient(
                     _state.value = _state.value.copy(
                         status = "Error",
                         connected = false,
-                        error = apiErr.message ?: "Failed to start stream",
+                        error = ApiErrors.describe(apiErr, "Failed to start stream"),
                     )
                 }
             } catch (t: Throwable) {
@@ -1658,7 +1672,7 @@ class WebRtcCameraClient(
                     _state.value = _state.value.copy(
                         status = "Error",
                         connected = false,
-                        error = t.message ?: "Failed to start stream",
+                        error = ApiErrors.describe(t, "Failed to start stream"),
                     )
                 }
             }

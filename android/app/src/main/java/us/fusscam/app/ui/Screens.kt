@@ -81,6 +81,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import us.fusscam.app.BuildConfig
+import us.fusscam.app.data.ApiErrors
 import us.fusscam.app.R
 import us.fusscam.app.data.AnubisPowSolver
 import us.fusscam.app.data.ApiException
@@ -517,7 +518,7 @@ fun CamerasScreen(
                                             .onSuccess { onMessage("Unlinked ${cam.label}"); onRefresh() }
                                             .onFailure { err ->
                                                 if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                                else onMessage("Unlink failed: ${err.message}")
+                                                else onMessage(ApiErrors.describe(err, "Unlink failed"))
                                             }
                                     }
                                 },
@@ -582,7 +583,7 @@ fun CamerasScreen(
                                                 .onSuccess { onMessage("Viewer disconnected"); onRefresh() }
                                                 .onFailure { err ->
                                                     if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                                    else onMessage("Disconnect failed: ${err.message}")
+                                                    else onMessage(ApiErrors.describe(err, "Disconnect failed"))
                                                 }
                                         }
                                     },
@@ -660,7 +661,7 @@ fun CamerasScreen(
                                     showPairDialog = false
                                     onUnauthorized()
                                 } else {
-                                    onMessage("Failed: ${err.message}")
+                                    onMessage(ApiErrors.describe(err, "Could not add the camera"))
                                 }
                             }
                         }
@@ -1089,7 +1090,7 @@ fun ShareScreen(
                                     onMessage(if (res.delivered) "Share invite emailed!" else "Invite link created!")
                                 }.onFailure { err ->
                                     if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                    else onMessage("Share failed: ${err.message}")
+                                    else onMessage(ApiErrors.describe(err, "Share failed"))
                                 }
                             }
                         },
@@ -1169,7 +1170,7 @@ fun ShareScreen(
                                         .onSuccess { onMessage("Share revoked"); reloadShares() }
                                         .onFailure { err ->
                                             if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                            else onMessage("Revoke failed: ${err.message}")
+                                            else onMessage(ApiErrors.describe(err, "Revoke failed"))
                                         }
                                 }
                             },
