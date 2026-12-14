@@ -21,6 +21,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -102,14 +103,21 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Debug builds only. `--ez debug_expire_token true` makes the saved session look expired, so that the
-     * silent renewal can be drilled on a real device without waiting a day. Release builds ignore it.
+     * Debug builds only; release builds ignore both.
+     * `--ez debug_expire_token true` makes the saved session look expired, so that the silent renewal can be
+     * drilled on a real device without waiting a day.
+     * `--ez debug_break_device_key true` also makes this device's key one the server has never seen, so that
+     * the renewal is refused for good: the drill for "day 30" and for a device signed out from elsewhere.
      */
     private fun applyDebugExtras(intent: Intent?) {
         if (!BuildConfig.DEBUG) return
         val store = sessionStore ?: return
-        if (intent?.getBooleanExtra("debug_expire_token", false) == true && store.token.isNotBlank()) {
+        if (intent == null || store.token.isBlank()) return
+        if (intent.getBooleanExtra("debug_expire_token", false)) {
             store.token = "v1.expired.debug"
+        }
+        if (intent.getBooleanExtra("debug_break_device_key", false) && store.deviceKeyId.isNotBlank()) {
+            store.deviceKeyId = "0".repeat(32)
         }
     }
 
@@ -145,6 +153,9 @@ private fun FussCamRootApp(
     var tab by remember { mutableIntStateOf(0) }
     var offlineLanMode by remember { mutableStateOf(false) }
     var activeWallSources by remember { mutableStateOf<List<WallSource>?>(null) }
+    // Watched, unlike the saved token itself: when the session is cleared while no profile is loaded (a refusal
+    // at start, or Sign Out on the reconnect screen) nothing else changes that would redraw the root screen.
+    val hasStoredSession by api.hasSession.collectAsState()
 
     fun toast(msg: String) {
         scope.launch { snackbar.showSnackbar(msg) }
@@ -232,7 +243,7 @@ private fun FussCamRootApp(
     val me = profile
     val rootScreen = SessionRestore.screenFor(
         hasProfile = me != null,
-        hasStoredSession = store.token.isNotBlank(),
+        hasStoredSession = hasStoredSession,
         offlineLanMode = offlineLanMode,
     )
     val badgeText = when {

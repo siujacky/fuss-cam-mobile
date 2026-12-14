@@ -498,4 +498,39 @@ class FussCamApiSessionTests {
         assertEquals("t-old", delete.bearer)
         assertEquals("t-old", store.token)
     }
+
+    @Test
+    fun theApiReportsWhetherASessionIsSaved() {
+        // The screens watch this to choose between the sign-in form and the reconnect screen. The saved token
+        // itself cannot be watched, so a screen reading it directly would not notice it being cleared.
+        assertFalse(api.hasSession.value)
+
+        serve { r ->
+            when (r.path) {
+                "/v1/auth/email-otp/verify" -> json(200, verifyOk)
+                "/v1/auth/device-key/challenge" -> json(200, challengeOk)
+                "/v1/auth/device-key/refresh" -> json(200, refreshOk("t-check"))
+                "/v1/me" -> json(200, meOk)
+                "/v1/auth/logout-all" -> error(500, "internal_error")
+                else -> null
+            }
+        }
+        runBlocking { api.verifyEmailOtp("a@b.example", "123456") }
+        assertTrue(api.hasSession.value)
+
+        // "Sign out all" failed, so this device is still signed in.
+        expectApiError { api.signOutEverywhere(removePasskeys = false) }
+        assertTrue(api.hasSession.value)
+
+        // What the screens call when the server refuses the session for good.
+        api.clearLocalSession()
+        assertFalse(api.hasSession.value)
+
+        // A device that was signed in when the app started, and then signs out.
+        signedInWithKey("t-old")
+        val restarted = FussCamApi(store, signer)
+        assertTrue(restarted.hasSession.value)
+        runBlocking { restarted.signOut() }
+        assertFalse(restarted.hasSession.value)
+    }
 }

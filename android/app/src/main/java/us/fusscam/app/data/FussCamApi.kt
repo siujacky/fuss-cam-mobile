@@ -2,6 +2,9 @@ package us.fusscam.app.data
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -50,6 +53,20 @@ class FussCamApi(
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val userAgent = "FussCamApp/1.1 (Android; Mobile)"
+
+    private val sessionSaved = MutableStateFlow(store.token.isNotBlank())
+
+    /**
+     * Whether a session is saved on this device. The screens watch this to choose between the sign-in form
+     * and the reconnect screen. The saved token itself cannot be watched, so a screen that read it directly
+     * would not notice it being cleared and would stay where it was.
+     */
+    val hasSession: StateFlow<Boolean> = sessionSaved.asStateFlow()
+
+    /** To be called after anything that writes or clears the saved token. */
+    private fun sessionChanged() {
+        sessionSaved.value = store.token.isNotBlank()
+    }
 
     fun getOrCreateDeviceFp(): String = store.getOrCreateDeviceFp()
 
@@ -228,6 +245,7 @@ class FussCamApi(
                 // Only replace the session that failed. If it is gone, somebody signed out; if it changed,
                 // somebody signed in again. Either way this renewal must not overwrite it.
                 if (store.token == failed) store.token = outcome.token
+                sessionChanged()
                 store.token.ifBlank { null }
             }
             is Renewal.Finished -> {
@@ -348,6 +366,7 @@ class FussCamApi(
     fun clearLocalSession() {
         runCatching { signer.delete() }
         store.clearSession()
+        sessionChanged()
     }
 
     /**
@@ -492,6 +511,7 @@ class FussCamApi(
         store.token = token
         store.userHash = userHash
         store.emailHint = res.optStringSafe("email_hint", "")
+        sessionChanged()
         if (offeredKey != null) adoptDeviceKey(res)
         // The code is spent once the server accepts it. If the profile cannot be loaded right now (timeout, 5xx),
         // sign-in has still succeeded: failing here would send the person back to verify a code that no longer
