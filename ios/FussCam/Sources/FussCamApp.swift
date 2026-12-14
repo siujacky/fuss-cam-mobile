@@ -3,7 +3,10 @@ import SwiftUI
 @main
 struct FussCamApp: App {
     private let store = KeychainStore.shared
-    private let api = FussCamAPI(store: KeychainStore.shared)
+    // Watched, unlike the saved token itself: `api.hasSession` changes when a session is stored or cleared.
+    // When that happens while no profile is loaded (a refusal at start, or Sign Out on the reconnect screen)
+    // nothing else changes that would redraw the root screen.
+    @StateObject private var api = FussCamAPI(store: KeychainStore.shared)
 
     @AppStorage("fc_theme_mode") private var themeMode: String = "system"
     @State private var profile: UserProfile?
@@ -11,10 +14,20 @@ struct FussCamApp: App {
     @State private var watchers: [LiveWatcher] = []
     @State private var lanProfiles: [LanRtspProfile] = KeychainStore.shared.loadLanProfiles()
     @State private var loadingCams = false
+    /// Why the profile could not be loaded although a session is saved; nil while there is nothing to report.
+    @State private var cloudLoadError: String?
     @State private var offlineLanMode = false
     @State private var activeWallSources: [WallSource]?
     @State private var pendingDeepLink: (kind: String, code: String)?
     @State private var bannerText: String?
+
+    private var rootScreen: RootScreen {
+        DeviceKeyProtocol.rootScreen(
+            hasProfile: profile != nil,
+            hasStoredSession: api.hasSession,
+            offlineLanMode: offlineLanMode
+        )
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -80,17 +93,18 @@ struct FussCamApp: App {
                         AccountTabView(
                             profile: me,
                             store: store,
-                            onSignOut: {
-                                store.clearSession()
-                                profile = nil
-                                cameras = []
-                                watchers = []
+                            api: api,
+                            onSignOut: signOut,
+                            onSignedOutEverywhere: { message in
+                                showSignedOut()
+                                showBanner(message)
                             },
+                            onUnauthorized: handleUnauthorized,
                             onBanner: showBanner
                         )
                         .tabItem { Label("Account", systemImage: "person.crop.circle.fill") }
                     }
-                } else if offlineLanMode {
+                } else if rootScreen == .lan {
                     LanRtspTabView(
                         profiles: lanProfiles,
                         onSave: { list in
@@ -105,6 +119,19 @@ struct FussCamApp: App {
                             }
                         },
                         onBackToSignIn: { offlineLanMode = false }
+                    )
+                } else if rootScreen == .restoring {
+                    // A session is saved and its profile is not loaded: at the start of the app, or after a
+                    // sign-in whose profile could not be fetched. This screen starts the loading itself.
+                    SessionRestoreView(
+                        loading: loadingCams,
+                        errorText: cloudLoadError,
+                        onRetry: {
+                            // The screen also asks every 15 seconds; one attempt at a time is enough.
+                            if !loadingCams { refreshCloud() }
+                        },
+                        onOfflineLan: { offlineLanMode = true },
+                        onSignOut: signOut
                     )
                 } else {
                     SignInView(
@@ -131,9 +158,6 @@ struct FussCamApp: App {
                 }
             }
             .preferredColorScheme(themeMode == "dark" ? .dark : (themeMode == "light" ? .light : nil))
-            .onAppear {
-                if !store.token.isEmpty { refreshCloud() }
-            }
             .onOpenURL { url in
                 let parsed = WallStateLogic.parseQrCode(url.absoluteString)
                 if (parsed.kind == "claim" || parsed.kind == "share"), !parsed.code.isEmpty {
@@ -154,20 +178,37 @@ struct FussCamApp: App {
         }
     }
 
+    /// What every way of ending the session leaves on screen. The session itself is cleared by `api`,
+    /// whose `hasSession` then takes the root view to the sign-in form.
+    private func showSignedOut() {
+        profile = nil
+        cameras = []
+        watchers = []
+        cloudLoadError = nil
+    }
+
     private func handleUnauthorized() {
         DispatchQueue.main.async {
-            store.clearSession()
-            profile = nil
-            cameras = []
-            watchers = []
+            // Renewal has already been tried by the time a 401 reaches the screens: this session is over.
+            api.clearLocalSession()
+            showSignedOut()
             activeWallSources = nil
             loadingCams = false
             showBanner("Session expired — please sign in again")
         }
     }
 
+    private func signOut() {
+        Task {
+            await api.signOut()
+            await MainActor.run {
+                showSignedOut()
+            }
+        }
+    }
+
     private func refreshCloud() {
-        guard !store.token.isEmpty else { return }
+        guard api.hasSession else { return }
         loadingCams = true
         Task {
             do {
@@ -186,16 +227,26 @@ struct FussCamApp: App {
                     watch = []
                 }
                 await MainActor.run {
+                    loadingCams = false
+                    // Signed out while this was on its way: there is no session left to show a profile for.
+                    guard api.hasSession else { return }
                     profile = me
                     cameras = cams
                     watchers = watch
-                    loadingCams = false
+                    cloudLoadError = nil
                 }
             } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
                 handleUnauthorized()
             } catch {
+                let described = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                let reason = described.isEmpty ? "Could not reach Fuss-Cam" : described
                 await MainActor.run {
                     loadingCams = false
+                    // Still signed in; the server just could not be reached. The reconnect screen says so.
+                    // Not after a sign-out that happened meanwhile: there is nothing left to reconnect.
+                    if profile == nil && api.hasSession {
+                        cloudLoadError = reason
+                    }
                 }
             }
         }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 enum FussCamAPIError: LocalizedError {
@@ -14,20 +15,94 @@ enum FussCamAPIError: LocalizedError {
     }
 }
 
-final class FussCamAPI {
-    let store: KeychainStore
+/// Lets one task at a time renew or end the session. Unlike an actor's own methods, whoever holds it may
+/// wait for the server while holding it, and the others queue up behind in the order they arrived.
+private actor SessionGate {
+    private var held = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !held {
+            held = true
+            return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            waiting.append(continuation)
+        }
+    }
+
+    func release() {
+        if waiting.isEmpty {
+            held = false
+        } else {
+            // Handed straight to the next in line, so nobody can slip in between.
+            waiting.removeFirst().resume()
+        }
+    }
+}
+
+final class FussCamAPI: ObservableObject {
+    /// Sent on the main thread each time `hasSession` has changed, which is what lets SwiftUI watch it.
+    let objectWillChange = ObservableObjectPublisher()
+
+    let store: SessionState
     let session: URLSession
+    private let signer: DeviceSigner
     private let userAgent = "FussCamApp/1.1 (iOS; Mobile)"
 
-    init(store: KeychainStore = .shared) {
+    /// Held while the session is renewed or ended, so the two can never overlap.
+    private let renewGate = SessionGate()
+
+    private let sessionFlagLock = NSLock()
+    private var sessionSaved: Bool
+
+    /// `configuration` is only ever given by unit tests, which answer the requests themselves.
+    init(
+        store: SessionState = KeychainStore.shared,
+        signer: DeviceSigner = KeychainDeviceSigner(),
+        configuration: URLSessionConfiguration = .ephemeral
+    ) {
         self.store = store
-        let cfg = URLSessionConfiguration.ephemeral
+        self.signer = signer
+        self.sessionSaved = !store.token.isEmpty
+        let cfg = configuration
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
         self.session = URLSession(configuration: cfg)
+    }
+
+    /// Whether a session is saved on this device. The root view watches this to choose between the sign-in
+    /// form and the reconnect screen. The saved token itself cannot be watched, so a view that read it
+    /// directly would not notice it being cleared and would stay where it was.
+    var hasSession: Bool {
+        sessionFlagLock.lock()
+        defer { sessionFlagLock.unlock() }
+        return sessionSaved
+    }
+
+    /// To be called after anything that writes the saved token.
+    private func sessionChanged() {
+        announceSession(saved: !store.token.isEmpty)
+    }
+
+    private func announceSession(saved: Bool) {
+        sessionFlagLock.lock()
+        let changed = sessionSaved != saved
+        sessionSaved = saved
+        sessionFlagLock.unlock()
+        guard changed else { return }
+        // SwiftUI may only be told on the main thread, and calls to the server finish on other threads.
+        // The view reads `hasSession` when it redraws, by which time the new value is in place.
+        if Thread.isMainThread {
+            objectWillChange.send()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.objectWillChange.send()
+            }
+        }
     }
 
     var deviceFingerprint: String {
@@ -98,6 +173,9 @@ final class FussCamAPI {
         )
     }
 
+    /// A call to the server. With `auth` it carries the session, and a 401 is answered by renewing the session
+    /// with this device's key and sending the call once more. Callers therefore only see a 401 when the
+    /// session is really over.
     private func requestJSON(
         method: String,
         pathSegments: [String],
@@ -105,15 +183,89 @@ final class FussCamAPI {
         body: [String: Any]? = nil,
         auth: Bool = true
     ) async throws -> [String: Any] {
+        if auth {
+            return try await sendWithSession(
+                method: method,
+                pathSegments: pathSegments,
+                queryItems: queryItems,
+                body: body,
+                gateHeld: false
+            )
+        }
+        return try await sendJSON(
+            method: method,
+            pathSegments: pathSegments,
+            queryItems: queryItems,
+            body: body,
+            bearer: nil
+        )
+    }
+
+    /// `gateHeld` says the caller already holds `renewGate`, which cannot be taken twice.
+    private func sendWithSession(
+        method: String,
+        pathSegments: [String],
+        queryItems: [URLQueryItem]? = nil,
+        body: [String: Any]? = nil,
+        gateHeld: Bool,
+        timeout: TimeInterval? = nil
+    ) async throws -> [String: Any] {
+        let used = store.token
+        do {
+            return try await sendJSON(
+                method: method,
+                pathSegments: pathSegments,
+                queryItems: queryItems,
+                body: body,
+                bearer: used,
+                timeout: timeout
+            )
+        } catch FussCamAPIError.httpError(let statusCode, let message) where statusCode == 401 {
+            let unauthorized = FussCamAPIError.httpError(statusCode: statusCode, message: message)
+            if used.isEmpty {
+                throw unauthorized
+            }
+            let fresh: String?
+            if gateHeld {
+                fresh = try await tokenAfterUnauthorized(failed: used)
+            } else {
+                fresh = try await withRenewGate { try await self.tokenAfterUnauthorized(failed: used) }
+            }
+            guard let renewed = fresh else {
+                throw unauthorized
+            }
+            return try await sendJSON(
+                method: method,
+                pathSegments: pathSegments,
+                queryItems: queryItems,
+                body: body,
+                bearer: renewed,
+                timeout: timeout
+            )
+        }
+    }
+
+    /// One HTTP exchange. `bearer` is sent exactly as given; nothing here knows about renewing a session.
+    private func sendJSON(
+        method: String,
+        pathSegments: [String],
+        queryItems: [URLQueryItem]? = nil,
+        body: [String: Any]? = nil,
+        bearer: String?,
+        timeout: TimeInterval? = nil
+    ) async throws -> [String: Any] {
         let url = try buildURL(pathSegments: pathSegments, queryItems: queryItems, webSocket: false)
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if let timeout = timeout {
+            req.timeoutInterval = timeout
+        }
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if auth && !store.token.isEmpty {
-            req.setValue("Bearer \(store.token)", forHTTPHeaderField: "Authorization")
+        if let bearer = bearer, !bearer.isEmpty {
+            req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         }
         if let body = body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -132,6 +284,245 @@ final class FussCamAPI {
             throw FussCamAPIError.httpError(statusCode: code, message: msg)
         }
         return parsed
+    }
+
+    // MARK: - 30-day sign-in: renewing the session with this device's key
+
+    private static let deviceKeyPath = ["v1", "auth", "device-key"]
+    private static let logoutPath = ["v1", "auth", "logout"]
+
+    /// Signing out must not hang on a dead connection.
+    private static let signOutTimeout: TimeInterval = 4
+    private static let defaultDeviceKeyLifetime: TimeInterval = 2_592_000
+
+    /// Screens show an error's message as it is, so this has to be a sentence.
+    private static let renewalFailedMessage = "Could not refresh your sign-in. Check your connection and try again."
+
+    private enum Renewal {
+        case token(String)
+
+        /// The key is of no more use: the server does not know it, it has expired, or it cannot sign.
+        case finished(code: String, tryAgain: Bool)
+
+        /// Nothing is known about the key: the server or the network did not cooperate.
+        case unavailable(tryAgain: Bool)
+    }
+
+    /// Runs `work` while holding `renewGate`. Renewing, signing in and signing out all go through here,
+    /// so a second 401 waits for the first renewal instead of starting its own, and Sign Out waits for both.
+    private func withRenewGate<T>(_ work: () async throws -> T) async rethrows -> T {
+        await renewGate.acquire()
+        do {
+            let result = try await work()
+            await renewGate.release()
+            return result
+        } catch {
+            await renewGate.release()
+            throw error
+        }
+    }
+
+    /// Called with `renewGate` held, after `failed` was answered with a 401. Returns the session to send the
+    /// call again with, or nil when the caller has to report the 401: there is nothing to renew with, the
+    /// person signed out meanwhile, or the key turned out to be finished.
+    private func tokenAfterUnauthorized(failed: String) async throws -> String? {
+        let current = store.token
+        if current.isEmpty {
+            return nil
+        }
+        // Another call was refused at the same moment and has renewed already.
+        if current != failed {
+            return current
+        }
+        if store.deviceKeyId.isEmpty {
+            return nil
+        }
+        let outcome = await renewWithDeviceKey()
+        switch outcome {
+        case .token(let token):
+            // Only replace the session that failed. If it is gone, somebody signed out; if it changed,
+            // somebody signed in again. Either way this renewal must not overwrite it.
+            if store.token == failed {
+                store.token = token
+            }
+            sessionChanged()
+            let stored = store.token
+            return stored.isEmpty ? nil : stored
+        case .finished(let code, _):
+            forgetDeviceKey(note: code)
+            return nil
+        case .unavailable:
+            // Not a 401: the person is still signed in, and the key is kept for the next try.
+            throw FussCamAPIError.httpError(statusCode: 503, message: Self.renewalFailedMessage)
+        }
+    }
+
+    /// One renewal: at most two tries. A second try is only worth it when the first failure could be a fluke.
+    private func renewWithDeviceKey() async -> Renewal {
+        let keyId = store.deviceKeyId
+        let first = await renewOnce(keyId: keyId)
+        let again: Bool
+        switch first {
+        case .token:
+            again = false
+        case .finished(_, let tryAgain):
+            again = tryAgain
+        case .unavailable(let tryAgain):
+            again = tryAgain
+        }
+        if again {
+            return await renewOnce(keyId: keyId)
+        }
+        return first
+    }
+
+    private func renewOnce(keyId: String) async -> Renewal {
+        let challenge: String
+        do {
+            let res = try await sendJSON(
+                method: "POST",
+                pathSegments: Self.deviceKeyPath + ["challenge"],
+                body: ["key_id": keyId],
+                bearer: nil
+            )
+            guard let issued = res["challenge"] as? String, !issued.isEmpty else {
+                return .unavailable(tryAgain: false)
+            }
+            challenge = issued
+        } catch {
+            return classifyRenewalFailure(error)
+        }
+        guard let signature = try? signer.sign(DeviceKeyProtocol.refreshMessage(keyId: keyId, challenge: challenge)) else {
+            return .finished(code: "keystore_error", tryAgain: true)
+        }
+        do {
+            let res = try await sendJSON(
+                method: "POST",
+                pathSegments: Self.deviceKeyPath + ["refresh"],
+                body: ["key_id": keyId, "challenge": challenge, "signature": signature],
+                bearer: nil
+            )
+            guard let token = res["token"] as? String, !token.isEmpty else {
+                return .unavailable(tryAgain: false)
+            }
+            return .token(token)
+        } catch {
+            return classifyRenewalFailure(error)
+        }
+    }
+
+    private func classifyRenewalFailure(_ error: Error) -> Renewal {
+        // Anything that is not an answer from the server (no network, a timeout) says nothing about the key.
+        guard let apiError = error as? FussCamAPIError, case .httpError(_, let message) = apiError else {
+            return .unavailable(tryAgain: false)
+        }
+        let code = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // A refused signature can be one unlucky signature; a second refusal is the key itself.
+        if code == "invalid_device_signature" {
+            return .finished(code: code, tryAgain: true)
+        }
+        if DeviceKeyProtocol.isDefinitiveRejection(code) {
+            return .finished(code: code, tryAgain: false)
+        }
+        // The challenge timed out, or another request replaced it: ask for a new one, once.
+        if code == "invalid_or_expired_device_challenge" {
+            return .unavailable(tryAgain: true)
+        }
+        return .unavailable(tryAgain: false)
+    }
+
+    private func forgetDeviceKey(note: String) {
+        signer.delete()
+        store.deviceKeyId = ""
+        store.deviceKeyExpiresAt = nil
+        store.deviceKeyNote = note
+    }
+
+    /// Makes the key this sign-in will offer. A new sign-in first abandons any earlier key, so that a failed
+    /// attempt can never leave a stored key id pointing at a different private key.
+    /// Returns nil, with the reason noted, when this device cannot have a 30-day key.
+    private func prepareDeviceKey() -> [String: Any]? {
+        forgetDeviceKey(note: "")
+        do {
+            let spki = try signer.create()
+            let proof = try signer.sign(DeviceKeyProtocol.enrollMessage(spki))
+            return ["alg": DeviceKeyProtocol.alg, "pubkey_spki": spki, "proof_sig": proof]
+        } catch {
+            signer.delete()
+            store.deviceKeyNote = "keystore_unavailable"
+            return nil
+        }
+    }
+
+    /// Stores what the server said about the key offered at sign-in, then proves the key once. Never throws.
+    private func adoptDeviceKey(_ res: [String: Any]) async {
+        guard let accepted = res["device_key"] as? [String: Any],
+              let keyId = accepted["key_id"] as? String, !keyId.isEmpty else {
+            forgetDeviceKey(note: (res["device_key_error"] as? String) ?? "")
+            return
+        }
+        let lifetime = (accepted["expires_in_sec"] as? Double) ?? Self.defaultDeviceKeyLifetime
+        store.deviceKeyId = keyId
+        store.deviceKeyExpiresAt = Date().addingTimeInterval(lifetime)
+        store.deviceKeyNote = ""
+        // Prove the key now, while the person is still looking at the screen, instead of finding out tomorrow.
+        // The session this check returns is thrown away: the one from the email code stays in use, because a
+        // renewed session is never allowed to add a passkey.
+        await withRenewGate { await self.checkDeviceKey() }
+    }
+
+    /// One renewal whose session is thrown away. A final refusal forgets the key; a temporary failure is ignored.
+    private func checkDeviceKey() async {
+        let outcome = await renewWithDeviceKey()
+        if case .finished(let code, _) = outcome {
+            forgetDeviceKey(note: code)
+        }
+    }
+
+    /// Forgets the session and this device's key, here only. Nothing is sent to the server.
+    func clearLocalSession() {
+        signer.delete()
+        store.clearSession()
+        // Not read back from the store: signed out is signed out, even if the Keychain should fail to
+        // forget the token. The root view must never be left waiting on a session nobody wants.
+        announceSession(saved: false)
+    }
+
+    /// Signs this device out. The server is told first, so it cancels the session and drops this device from
+    /// its list; if that fails the device is signed out all the same. An expired session is renewed once for
+    /// the purpose. Never throws.
+    func signOut() async {
+        await withRenewGate { await self.signOutHoldingGate() }
+    }
+
+    private func signOutHoldingGate() async {
+        if !store.token.isEmpty {
+            // Signing out here matters more than telling the server, so a failure is ignored.
+            _ = try? await sendWithSession(
+                method: "POST",
+                pathSegments: Self.logoutPath,
+                gateHeld: true,
+                timeout: Self.signOutTimeout
+            )
+        }
+        clearLocalSession()
+    }
+
+    /// Signs every device of the account out, this one included. Throws, and leaves this device signed in,
+    /// when the server could not be told: "all devices" must not be reported unless it happened.
+    func signOutEverywhere(removePasskeys: Bool) async throws -> (left: Int, removed: Int) {
+        try await withRenewGate { try await self.signOutEverywhereHoldingGate(removePasskeys: removePasskeys) }
+    }
+
+    private func signOutEverywhereHoldingGate(removePasskeys: Bool) async throws -> (left: Int, removed: Int) {
+        let res = try await sendWithSession(
+            method: "POST",
+            pathSegments: ["v1", "auth", "logout-all"],
+            body: ["remove_passkeys": removePasskeys],
+            gateHeld: true
+        )
+        clearLocalSession()
+        return (left: (res["passkeys"] as? Int) ?? 0, removed: (res["passkeys_removed"] as? Int) ?? 0)
     }
 
     func fetchFormToken() async throws -> String {
@@ -207,22 +598,46 @@ final class FussCamAPI {
     }
 
     func verifyEmailOtp(email: String, code: String) async throws -> UserProfile {
-        let res = try await requestJSON(
-            method: "POST",
-            pathSegments: ["v1", "auth", "email-otp", "verify"],
-            body: [
-                "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
-                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
-            ],
-            auth: false
-        )
+        // The key for 30-day sign-in travels with the code: the server only registers a key inside a sign-in.
+        let offeredKey = await withRenewGate { self.prepareDeviceKey() }
+        var payload: [String: Any] = [
+            "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let offered = offeredKey {
+            payload["device_key"] = offered
+        }
+        let res: [String: Any]
+        do {
+            res = try await requestJSON(
+                method: "POST",
+                pathSegments: ["v1", "auth", "email-otp", "verify"],
+                body: payload,
+                auth: false
+            )
+        } catch {
+            // The key made for this attempt was never registered.
+            if offeredKey != nil {
+                signer.delete()
+            }
+            throw error
+        }
         guard let token = res["token"] as? String, !token.isEmpty,
               let hash = res["user_hash"] as? String, !hash.isEmpty else {
+            if offeredKey != nil {
+                signer.delete()
+            }
             throw FussCamAPIError.invalidResponse
         }
         store.token = token
         store.userHash = hash
         if let hint = res["email_hint"] as? String { store.emailHint = hint }
+        // The root view hears of the new session when this sign-in is over, whichever way it ends. Told now,
+        // it would take the sign-in form off the screen while the form is still waiting for this call.
+        defer { sessionChanged() }
+        if offeredKey != nil {
+            await adoptDeviceKey(res)
+        }
         return try await getMe()
     }
 
