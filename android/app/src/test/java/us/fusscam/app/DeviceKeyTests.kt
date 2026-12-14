@@ -7,6 +7,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import us.fusscam.app.data.DeviceKeyProtocol
+import us.fusscam.app.data.RootScreen
+import us.fusscam.app.data.SessionRestore
 import us.fusscam.app.data.SignedInDevice
 import java.security.KeyPairGenerator
 import java.security.Signature
@@ -139,5 +141,20 @@ class DeviceKeyTests {
         assertEquals("Web browser · last active 15 Jan 2027", DeviceKeyProtocol.deviceLine(device("web", false), utc))
         assertTrue(DeviceKeyProtocol.deviceLine(device("ios", false), utc).startsWith("iOS app"))
         assertTrue(DeviceKeyProtocol.deviceLine(device("fridge", false), utc).startsWith("Device"))
+    }
+
+    @Test
+    fun aStoredSessionShowsTheReconnectScreenNotTheSignInForm() {
+        // A saved session whose profile has not loaded: the server could not be reached, nobody signed out.
+        assertEquals(RootScreen.RESTORING, SessionRestore.screenFor(hasProfile = false, hasStoredSession = true, offlineLanMode = false))
+        assertEquals(RootScreen.SIGN_IN, SessionRestore.screenFor(hasProfile = false, hasStoredSession = false, offlineLanMode = false))
+        // The LAN wall can be opened from either of those two.
+        assertEquals(RootScreen.LAN, SessionRestore.screenFor(hasProfile = false, hasStoredSession = true, offlineLanMode = true))
+        assertEquals(RootScreen.LAN, SessionRestore.screenFor(hasProfile = false, hasStoredSession = false, offlineLanMode = true))
+        for (stored in listOf(true, false)) {
+            for (lan in listOf(true, false)) {
+                assertEquals(RootScreen.MAIN, SessionRestore.screenFor(hasProfile = true, hasStoredSession = stored, offlineLanMode = lan))
+            }
+        }
     }
 }

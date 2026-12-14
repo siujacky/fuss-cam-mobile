@@ -204,3 +204,20 @@ interface SessionState {
     /** Forgets the session and the three device-key values. */
     fun clearSession()
 }
+
+/** Which of the app's top-level screens to show. */
+enum class RootScreen { SIGN_IN, RESTORING, LAN, MAIN }
+
+object SessionRestore {
+    /**
+     * A saved session whose profile has not loaded yet means "the server has not answered", not "signed out".
+     * Showing the sign-in form there would look like the daily sign-out this whole feature removes, because the
+     * daily renewal usually happens on exactly that first call.
+     */
+    fun screenFor(hasProfile: Boolean, hasStoredSession: Boolean, offlineLanMode: Boolean): RootScreen = when {
+        hasProfile -> RootScreen.MAIN
+        offlineLanMode -> RootScreen.LAN
+        hasStoredSession -> RootScreen.RESTORING
+        else -> RootScreen.SIGN_IN
+    }
+}
