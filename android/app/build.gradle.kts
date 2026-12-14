@@ -114,4 +114,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.json:json:20240303")
+    // A local stand-in for fuss-cam.us, so the app's real network code is what the tests run.
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

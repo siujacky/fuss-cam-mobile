@@ -1,6 +1,9 @@
 package us.fusscam.app.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -12,6 +15,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import us.fusscam.app.BuildConfig
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class ApiException(
@@ -29,7 +33,13 @@ private fun JSONObject.optStringSafe(key: String, fallback: String = ""): String
     return optStringOrNull(key) ?: fallback
 }
 
-class FussCamApi(private val store: SessionStore) {
+/** What "Sign Out All Devices" reports back: passkeys are only removed when asked. */
+data class SignOutAllResult(val passkeysLeft: Int, val passkeysRemoved: Int)
+
+class FussCamApi(
+    private val store: SessionState,
+    private val signer: DeviceSigner = KeystoreDeviceSigner(),
+) {
     val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -103,12 +113,49 @@ class FussCamApi(private val store: SessionStore) {
         }
     }
 
+    /**
+     * A call to the server. With [auth] it carries the session, and a 401 is answered by renewing the session
+     * with this device's key and sending the call once more. Callers therefore only see a 401 when the
+     * session is really over.
+     */
     private suspend fun requestJson(
         method: String,
         pathSegments: List<String>,
         queryParams: Map<String, String> = emptyMap(),
         body: JSONObject? = null,
         auth: Boolean = true,
+    ): JSONObject =
+        if (auth) sendWithSession(method, pathSegments, queryParams, body, lockHeld = false)
+        else sendJson(method, pathSegments, queryParams, body)
+
+    /** [lockHeld] says the caller already holds [renewLock], which cannot be taken twice. */
+    private suspend fun sendWithSession(
+        method: String,
+        pathSegments: List<String>,
+        queryParams: Map<String, String>,
+        body: JSONObject?,
+        lockHeld: Boolean,
+        callTimeoutMs: Long = 0,
+    ): JSONObject {
+        val used = store.token
+        try {
+            return sendJson(method, pathSegments, queryParams, body, used, callTimeoutMs)
+        } catch (e: ApiException) {
+            if (e.statusCode != 401 || used.isBlank()) throw e
+            val fresh = (if (lockHeld) tokenAfterUnauthorized(used) else renewLock.withLock { tokenAfterUnauthorized(used) })
+                ?: throw e
+            return sendJson(method, pathSegments, queryParams, body, fresh, callTimeoutMs)
+        }
+    }
+
+    /** One HTTP exchange. [bearer] is sent exactly as given; nothing here knows about renewing a session. */
+    private suspend fun sendJson(
+        method: String,
+        pathSegments: List<String>,
+        queryParams: Map<String, String> = emptyMap(),
+        body: JSONObject? = null,
+        bearer: String? = null,
+        callTimeoutMs: Long = 0,
     ): JSONObject = withContext(Dispatchers.IO) {
         val urlBuilder = baseHttpUrl().newBuilder()
         for (seg in pathSegments) {
@@ -124,8 +171,8 @@ class FussCamApi(private val store: SessionStore) {
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("Accept", "application/json")
 
-        if (auth && store.token.isNotBlank()) {
-            builder.header("Authorization", "Bearer ${store.token}")
+        if (!bearer.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $bearer")
         }
 
         val reqBody = body?.toString()?.toRequestBody(jsonMedia)
@@ -136,7 +183,9 @@ class FussCamApi(private val store: SessionStore) {
             else -> builder.post(reqBody ?: "{}".toRequestBody(jsonMedia))
         }
 
-        http.newCall(builder.build()).execute().use { resp ->
+        val call = http.newCall(builder.build())
+        if (callTimeoutMs > 0) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             val obj = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
             if (!resp.isSuccessful) {
@@ -145,6 +194,215 @@ class FussCamApi(private val store: SessionStore) {
                 throw ApiException(resp.code, errCode, msg)
             }
             obj
+        }
+    }
+
+    // ── 30-day sign-in: renewing the session with this device's key ──────────────────────────────────────────
+
+    /** Held while the session is renewed or ended, so the two can never overlap. */
+    private val renewLock = Mutex()
+
+    private sealed interface Renewal {
+        data class Token(val token: String) : Renewal
+
+        /** The key is of no more use: the server does not know it, it has expired, or it cannot sign. */
+        data class Finished(val code: String, val tryAgain: Boolean) : Renewal
+
+        /** Nothing is known about the key: the server or the network did not cooperate. */
+        data class Unavailable(val tryAgain: Boolean) : Renewal
+    }
+
+    /**
+     * Called with [renewLock] held, after [failed] was answered with a 401. Returns the session to send the
+     * call again with, or null when the caller has to report the 401: there is nothing to renew with, the
+     * person signed out meanwhile, or the key turned out to be finished.
+     */
+    private suspend fun tokenAfterUnauthorized(failed: String): String? {
+        val current = store.token
+        if (current.isBlank()) return null
+        // Another call was refused at the same moment and has renewed already.
+        if (current != failed) return current
+        if (store.deviceKeyId.isBlank()) return null
+        return when (val outcome = renewWithDeviceKey()) {
+            is Renewal.Token -> {
+                // Only replace the session that failed. If it is gone, somebody signed out; if it changed,
+                // somebody signed in again. Either way this renewal must not overwrite it.
+                if (store.token == failed) store.token = outcome.token
+                store.token.ifBlank { null }
+            }
+            is Renewal.Finished -> {
+                forgetDeviceKey(outcome.code)
+                null
+            }
+            is Renewal.Unavailable -> throw ApiException(503, "session_renewal_failed", RENEWAL_FAILED_MESSAGE)
+        }
+    }
+
+    /** One renewal: at most two tries. A second try is only worth it when the first failure could be a fluke. */
+    private suspend fun renewWithDeviceKey(): Renewal {
+        val keyId = store.deviceKeyId
+        val first = renewOnce(keyId)
+        val again = when (first) {
+            is Renewal.Token -> false
+            is Renewal.Finished -> first.tryAgain
+            is Renewal.Unavailable -> first.tryAgain
+        }
+        return if (again) renewOnce(keyId) else first
+    }
+
+    private suspend fun renewOnce(keyId: String): Renewal {
+        val challenge = try {
+            sendJson("POST", DEVICE_KEY_PATH + "challenge", body = JSONObject().put("key_id", keyId))
+                .optStringOrNull("challenge") ?: return Renewal.Unavailable(tryAgain = false)
+        } catch (e: ApiException) {
+            return classifyRenewalFailure(e)
+        } catch (_: IOException) {
+            return Renewal.Unavailable(tryAgain = false)
+        }
+        val signature = withContext(Dispatchers.IO) {
+            runCatching { signer.sign(DeviceKeyProtocol.refreshMessage(keyId, challenge)) }.getOrNull()
+        } ?: return Renewal.Finished("keystore_error", tryAgain = true)
+        return try {
+            val body = JSONObject().put("key_id", keyId).put("challenge", challenge).put("signature", signature)
+            sendJson("POST", DEVICE_KEY_PATH + "refresh", body = body).optStringOrNull("token")
+                ?.let { Renewal.Token(it) } ?: Renewal.Unavailable(tryAgain = false)
+        } catch (e: ApiException) {
+            classifyRenewalFailure(e)
+        } catch (_: IOException) {
+            Renewal.Unavailable(tryAgain = false)
+        }
+    }
+
+    private fun classifyRenewalFailure(e: ApiException): Renewal {
+        val code = e.errorCode.trim().lowercase(Locale.US)
+        return when {
+            // A refused signature can be one unlucky signature; a second refusal is the key itself.
+            code == "invalid_device_signature" -> Renewal.Finished(code, tryAgain = true)
+            DeviceKeyProtocol.isDefinitiveRejection(code) -> Renewal.Finished(code, tryAgain = false)
+            // The challenge timed out, or another request replaced it: ask for a new one, once.
+            code == "invalid_or_expired_device_challenge" -> Renewal.Unavailable(tryAgain = true)
+            else -> Renewal.Unavailable(tryAgain = false)
+        }
+    }
+
+    private fun forgetDeviceKey(note: String) {
+        runCatching { signer.delete() }
+        store.deviceKeyId = ""
+        store.deviceKeyExpiresAtMs = 0L
+        store.deviceKeyNote = note
+    }
+
+    /**
+     * Makes the key this sign-in will offer. A new sign-in first abandons any earlier key, so that a failed
+     * attempt can never leave a stored key id pointing at a different private key.
+     * Returns null, with the reason noted, when this device cannot have a 30-day key.
+     */
+    private suspend fun prepareDeviceKey(): JSONObject? = withContext(Dispatchers.IO) {
+        forgetDeviceKey("")
+        if (!store.isSecureStorageAvailable) {
+            // The session would not survive a restart anyway; a registered key would only be an orphan.
+            store.deviceKeyNote = "secure_storage_unavailable"
+            return@withContext null
+        }
+        runCatching {
+            val spki = signer.create()
+            JSONObject()
+                .put("alg", DeviceKeyProtocol.ALG)
+                .put("pubkey_spki", spki)
+                .put("proof_sig", signer.sign(DeviceKeyProtocol.enrollMessage(spki)))
+        }.getOrElse {
+            runCatching { signer.delete() }
+            store.deviceKeyNote = "keystore_unavailable"
+            null
+        }
+    }
+
+    /** Stores what the server said about the key offered at sign-in, then proves the key once. Never throws. */
+    private suspend fun adoptDeviceKey(res: JSONObject) {
+        val accepted = res.optJSONObject("device_key")
+        val keyId = accepted?.optStringOrNull("key_id")
+        if (accepted == null || keyId == null) {
+            forgetDeviceKey(res.optStringSafe("device_key_error", ""))
+            return
+        }
+        store.deviceKeyId = keyId
+        store.deviceKeyExpiresAtMs =
+            System.currentTimeMillis() + accepted.optLong("expires_in_sec", DEFAULT_DEVICE_KEY_SEC) * 1000L
+        store.deviceKeyNote = ""
+        // Prove the key now, while the person is still looking at the screen, instead of finding out tomorrow.
+        // The session this check returns is thrown away: the one from the email code stays in use, because a
+        // renewed session is never allowed to add a passkey.
+        renewLock.withLock {
+            val outcome = try {
+                renewWithDeviceKey()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Renewal.Unavailable(tryAgain = false)
+            }
+            if (outcome is Renewal.Finished) forgetDeviceKey(outcome.code)
+        }
+    }
+
+    /** Forgets the session and this device's key, here only. Nothing is sent to the server. */
+    fun clearLocalSession() {
+        runCatching { signer.delete() }
+        store.clearSession()
+    }
+
+    /**
+     * Signs this device out. The server is told first, so it cancels the session and drops this device from
+     * its list; if that fails the device is signed out all the same. An expired session is renewed once for
+     * the purpose. Never throws.
+     */
+    suspend fun signOut() {
+        renewLock.withLock {
+            try {
+                if (store.token.isNotBlank()) {
+                    sendWithSession("POST", LOGOUT_PATH, emptyMap(), null, lockHeld = true, callTimeoutMs = SIGN_OUT_TIMEOUT_MS)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Signing out here matters more than telling the server.
+            } finally {
+                clearLocalSession()
+            }
+        }
+    }
+
+    /**
+     * Signs every device of the account out, this one included. Throws, and leaves this device signed in,
+     * when the server could not be told: "all devices" must not be reported unless it happened.
+     */
+    suspend fun signOutEverywhere(removePasskeys: Boolean): SignOutAllResult = renewLock.withLock {
+        val body = JSONObject().put("remove_passkeys", removePasskeys)
+        val res = sendWithSession("POST", listOf("v1", "auth", "logout-all"), emptyMap(), body, lockHeld = true)
+        clearLocalSession()
+        SignOutAllResult(passkeysLeft = res.optInt("passkeys", 0), passkeysRemoved = res.optInt("passkeys_removed", 0))
+    }
+
+    suspend fun listDevices(): List<SignedInDevice> {
+        val arr = requestJson("GET", listOf("v1", "auth", "devices")).optJSONArray("devices") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { i ->
+            val d = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = d.optStringOrNull("id") ?: return@mapNotNull null
+            SignedInDevice(
+                id = id,
+                kind = d.optStringSafe("kind", ""),
+                createdAtMs = d.optLong("created_at", 0L),
+                lastUsedAtMs = d.optLong("last_used_at", 0L),
+                expiresAtMs = d.optLong("expires_at", 0L),
+                current = d.optBoolean("current", false),
+            )
+        }
+    }
+
+    /** Signs another device of this account out. This device stays signed in. */
+    suspend fun signOutDevice(id: String) {
+        require(DEVICE_ID_REGEX.matches(id)) { "Invalid device ID" }
+        renewLock.withLock {
+            sendWithSession("DELETE", listOf("v1", "auth", "devices", id), emptyMap(), null, lockHeld = true)
         }
     }
 
@@ -209,15 +467,24 @@ class FussCamApi(private val store: SessionStore) {
     }
 
     suspend fun verifyEmailOtp(email: String, code: String): UserProfile {
+        // The key for 30-day sign-in travels with the code: the server only registers a key inside a sign-in.
+        val offeredKey = renewLock.withLock { prepareDeviceKey() }
         val payload = JSONObject()
             .put("email", email.trim())
             .put("code", code.trim())
-        val res = requestJson(
-            method = "POST",
-            pathSegments = listOf("v1", "auth", "email-otp", "verify"),
-            body = payload,
-            auth = false,
-        )
+        if (offeredKey != null) payload.put("device_key", offeredKey)
+        val res = try {
+            requestJson(
+                method = "POST",
+                pathSegments = listOf("v1", "auth", "email-otp", "verify"),
+                body = payload,
+                auth = false,
+            )
+        } catch (e: Throwable) {
+            // The key made for this attempt was never registered.
+            if (offeredKey != null) runCatching { signer.delete() }
+            throw e
+        }
         val token = res.optStringOrNull("token")
             ?: throw ApiException(0, "invalid_verify", "Missing session token")
         val userHash = res.optStringOrNull("user_hash")
@@ -225,6 +492,7 @@ class FussCamApi(private val store: SessionStore) {
         store.token = token
         store.userHash = userHash
         store.emailHint = res.optStringSafe("email_hint", "")
+        if (offeredKey != null) adoptDeviceKey(res)
         // The code is spent once the server accepts it. If the profile cannot be loaded right now (timeout, 5xx),
         // sign-in has still succeeded: failing here would send the person back to verify a code that no longer
         // exists. The caller reloads the profile (MainActivity.refreshCloud). A rejected token stays an error.
@@ -425,5 +693,18 @@ class FussCamApi(private val store: SessionStore) {
 
     suspend fun acceptShare(inviteCode: String) {
         requestJson("POST", listOf("v1", "shares", "accept"), body = JSONObject().put("invite_code", inviteCode.trim()))
+    }
+
+    private companion object {
+        val DEVICE_KEY_PATH = listOf("v1", "auth", "device-key")
+        val LOGOUT_PATH = listOf("v1", "auth", "logout")
+        val DEVICE_ID_REGEX = Regex("^[0-9a-f]{16}$")
+
+        /** Signing out must not hang on a dead connection. */
+        const val SIGN_OUT_TIMEOUT_MS = 4_000L
+        const val DEFAULT_DEVICE_KEY_SEC = 2_592_000L
+
+        // Screens outside sign-in show an exception's message as it is, so this has to be a sentence.
+        const val RENEWAL_FAILED_MESSAGE = "Could not refresh your sign-in. Check your connection and try again."
     }
 }
