@@ -1405,3 +1405,64 @@ object UdcpProtocol {
         else -> fallbackMsg.ifBlank { "Control failed" }
     }
 }
+
+object AuthProtocol {
+    /**
+     * Turns a sign-in error code into text a person can act on.
+     *
+     * [errorCode] is the machine code: the `error` field of a fuss-cam.us reply (for example
+     * `missing_form_token`, `otp_invalid`, `ip_rate_limited`) or a client-side code from [FussCamApi].
+     * [fallbackMsg] is the exception's message. For server replies it is that same bare code, so it
+     * is only worth showing when it differs from [errorCode].
+     */
+    fun friendlyError(errorCode: String, fallbackMsg: String = ""): String {
+        val code = errorCode.trim().lowercase(Locale.US)
+        // A message that merely repeats the code tells a person nothing; a written sentence does.
+        val written = fallbackMsg.trim().takeIf { it.isNotEmpty() && !it.equals(code, ignoreCase = true) }
+        // Default wording: each branch is one action the person can take. Reword freely.
+        return when {
+            code.startsWith("http_") ->
+                "The Fuss-Cam server returned an error (${code.removePrefix("http_")}). Please try again shortly."
+            written != null -> written
+            code in OUTDATED_APP_CODES ->
+                "This version of Fuss-Cam is out of date. Please update the app, then sign in again."
+            code in TRY_AGAIN_CODES ->
+                "The security check timed out or your network changed. Please try again."
+            code.startsWith("otp_") && code != "otp_cooldown_active" && code != "otp_locked" ->
+                "That code is wrong or has expired. Use the newest email, or request a new code."
+            code.endsWith("_rate_limited") || code.endsWith("_reached") || code.endsWith("_locked") ||
+                code == "otp_cooldown_active" ->
+                "Too many attempts. Please wait a while before trying again."
+            code.startsWith("domain_") || code in EMAIL_PROBLEM_CODES ->
+                "That email address can't receive sign-in codes. Check it, or use a different address."
+            code.endsWith("_blocked") || code == "bot_honeypot_triggered" ->
+                "Sign-in was blocked by the security check. Try again later or from another network."
+            code.isEmpty() -> "Sign-in failed. Please try again."
+            // An unknown rejection most likely means the server is newer than this app.
+            else -> "Sign-in was rejected ($code). If this keeps happening, update the app."
+        }
+    }
+
+    /** The server expects something this build does not send: only a newer app can fix it. */
+    private val OUTDATED_APP_CODES = setOf(
+        "missing_form_token", "invalid_form_token", "human_verification_required",
+        "anubis_pow_required", "missing_pow_solution",
+    )
+
+    /** One-off conditions: the token or proof-of-work aged out, or the caller's address changed mid-flow. */
+    private val TRY_AGAIN_CODES = setOf(
+        "form_token_expired", "form_token_ip_mismatch", "form_token_replayed", "form_submitted_too_fast",
+        "invalid_form_token_signature", "pow_challenge_expired", "pow_ip_mismatch", "pow_difficulty_insufficient",
+    )
+
+    private val EMAIL_PROBLEM_CODES = setOf(
+        "invalid_email", "invalid_email_domain", "disposable_email_not_allowed",
+        "email_domain_no_mx", "email_domain_temporarily_paused",
+    )
+
+    /** What the sign-in screen shows for a failure: API errors are translated, anything else keeps its own message. */
+    fun describe(err: Throwable, fallback: String): String = when (err) {
+        is ApiException -> friendlyError(err.errorCode, err.message.orEmpty())
+        else -> err.message ?: fallback
+    }
+}

@@ -79,9 +79,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import us.fusscam.app.BuildConfig
 import us.fusscam.app.R
 import us.fusscam.app.data.AnubisPowSolver
 import us.fusscam.app.data.ApiException
+import us.fusscam.app.data.AuthProtocol
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.FussCamApi
 import us.fusscam.app.data.LanRtspProfile
@@ -191,7 +193,7 @@ fun SignInScreen(
                 statusText = "6-digit code sent! Check your email."
             }.onFailure { err ->
                 statusText = null
-                errorText = err.message ?: "Failed to send OTP"
+                errorText = AuthProtocol.describe(err, "Failed to send OTP")
             }
             if (tokenConsumed) {
                 prefetchFormTokenAsync()
@@ -223,6 +225,12 @@ fun SignInScreen(
                 Text(
                     "Passwordless Email + 6-digit OTP · Direct P2P WebRTC · Zero-PII",
                     style = MaterialTheme.typography.bodySmall,
+                    color = p.secondaryLabel,
+                )
+                // Shown so the installed build can be identified at a glance when sign-in misbehaves.
+                Text(
+                    "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.labelSmall,
                     color = p.secondaryLabel,
                 )
 
@@ -266,7 +274,7 @@ fun SignInScreen(
                                     .onSuccess { profile -> onSignedIn(profile) }
                                     .onFailure {
                                         statusText = null
-                                        errorText = it.message ?: "Verification failed"
+                                        errorText = AuthProtocol.describe(it, "Verification failed")
                                     }
                                 busy = false
                             }

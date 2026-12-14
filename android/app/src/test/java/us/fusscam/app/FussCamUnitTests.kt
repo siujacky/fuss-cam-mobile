@@ -6,11 +6,14 @@ import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.fusscam.app.data.AnubisPowSolver
+import us.fusscam.app.data.ApiException
+import us.fusscam.app.data.AuthProtocol
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.LanRtspProfile
 import us.fusscam.app.data.NvrChannel
@@ -791,5 +794,52 @@ class FussCamUnitTests {
         assertFalse(noChannel.has("channel"))
         val withChannel = UdcpProtocol.buildCtrlCommandJson("siren", "r2", "yard")
         assertEquals("yard", withChannel.getString("channel"))
+    }
+
+    @Test
+    fun authFriendlyErrorExplainsOutdatedAppAndNeverEchoesBareCode() {
+        assertTrue(AuthProtocol.friendlyError("missing_form_token").contains("update", ignoreCase = true))
+        assertTrue(AuthProtocol.friendlyError("").isNotBlank())
+        assertNotEquals("some_future_code", AuthProtocol.friendlyError("some_future_code", "some_future_code"))
+    }
+
+    @Test
+    fun authDescribeSendsApiErrorsThroughFriendlyErrorAndKeepsOtherMessages() {
+        assertEquals(
+            AuthProtocol.friendlyError("otp_invalid", "otp_invalid"),
+            AuthProtocol.describe(ApiException(400, "otp_invalid", "otp_invalid"), "Verification failed"),
+        )
+        assertEquals("timeout", AuthProtocol.describe(java.io.IOException("timeout"), "Failed to send OTP"))
+        assertEquals("Failed to send OTP", AuthProtocol.describe(RuntimeException(), "Failed to send OTP"))
+    }
+
+    @Test
+    fun authFriendlyErrorGroupsServerCodesByWhatThePersonShouldDo() {
+        // Server replies carry the bare code as both errorCode and message.
+        fun server(code: String) = AuthProtocol.friendlyError(code, code)
+
+        val retry = server("form_token_expired")
+        assertEquals(retry, server("pow_ip_mismatch"))
+        assertTrue(retry.contains("try again", ignoreCase = true))
+
+        val wait = server("ip_rate_limited")
+        assertEquals(wait, server("email_daily_limit_reached"))
+        assertEquals(wait, server("otp_locked"))
+        assertTrue(wait.contains("wait", ignoreCase = true))
+
+        assertTrue(server("otp_invalid").contains("code", ignoreCase = true))
+        assertTrue(server("domain_no_mx").contains("email", ignoreCase = true))
+        assertTrue(server("automated_client_blocked").contains("blocked", ignoreCase = true))
+        assertTrue(server("http_502").contains("502"))
+    }
+
+    @Test
+    fun authFriendlyErrorPrefersAHumanWrittenMessageAndKeepsUnknownCodesTraceable() {
+        val written = "Email delivery failed (send_failed). Please try again later."
+        assertEquals(written, AuthProtocol.friendlyError("send_failed", written))
+
+        val unknown = AuthProtocol.friendlyError("some_future_code", "some_future_code")
+        assertTrue(unknown.contains("some_future_code"))
+        assertTrue(unknown.contains("update", ignoreCase = true))
     }
 }
