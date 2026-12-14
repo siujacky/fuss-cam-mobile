@@ -904,7 +904,7 @@ final class DeviceKeyTests: XCTestCase {
         XCTAssertFalse(api.hasSession)
 
         // SwiftUI is told through `objectWillChange`, which has to be sent on the main thread.
-        let told = expectation(description: "the root view is told when a session is saved and when it is cleared")
+        let told = XCTestExpectation(description: "the root view is told when a session is saved and when it is cleared")
         told.expectedFulfillmentCount = 2
         let toldOnMain = Counter()
         let watching = api.objectWillChange.sink { _ in
