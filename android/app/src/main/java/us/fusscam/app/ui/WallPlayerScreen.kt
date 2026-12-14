@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -869,12 +870,32 @@ private fun CloudWebRtcTile(
         playheadEpochMs = playheadEpochMs,
     )
 
+    // One definition for both layouts below, so the bar cannot be left out of either of them.
+    val deviceControlsBar: @Composable () -> Unit = {
+        if (isSingleView && (tileState.effectiveDeviceCaps != null || tileState.liveEvents.isNotEmpty())) {
+            DeviceControlsBar(
+                caps = tileState.effectiveDeviceCaps,
+                state = tileState.effectiveDeviceState,
+                liveEvents = tileState.liveEvents,
+                canControl = source.camera.canPtz,
+                isOwner = source.camera.isOwner,
+                notice = tileState.ctrlNotice,
+                noticeIsError = tileState.ctrlNoticeIsError,
+                onSendControl = { action, params -> client.sendDeviceControl(action, params) },
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         val isLandscapeDock = maxWidth >= 600.dp && maxWidth > maxHeight
         if (isLandscapeDock && showPtzDock) {
             Row(modifier = Modifier.fillMaxSize()) {
-                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                    videoPane(paneArgs)
+                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        videoPane(paneArgs)
+                    }
+                    deviceControlsBar()
                 }
                 PtzControlDock(
                     caps = effectivePtzCaps,
@@ -903,19 +924,7 @@ private fun CloudWebRtcTile(
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     videoPane(paneArgs)
                 }
-                if (isSingleView && (tileState.effectiveDeviceCaps != null || tileState.liveEvents.isNotEmpty())) {
-                    DeviceControlsBar(
-                        caps = tileState.effectiveDeviceCaps,
-                        state = tileState.effectiveDeviceState,
-                        liveEvents = tileState.liveEvents,
-                        canControl = source.camera.canPtz,
-                        isOwner = source.camera.isOwner,
-                        notice = tileState.ctrlNotice,
-                        noticeIsError = tileState.ctrlNoticeIsError,
-                        onSendControl = { action, params -> client.sendDeviceControl(action, params) },
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                }
+                deviceControlsBar()
                 if (showTimelineDock) {
                     TimelineControlDock(
                         allowedWindow = source.camera.recWindow,

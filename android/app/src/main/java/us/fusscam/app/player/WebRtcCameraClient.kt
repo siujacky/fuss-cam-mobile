@@ -317,6 +317,9 @@ class WebRtcCameraClient(
                 error = null,
                 ptzState = PtzUiState(),
                 recState = RecTimelineUiState(),
+                // A control result belongs to the channel it was sent on.
+                ctrlNotice = null,
+                ctrlNoticeIsError = false,
             )
         }
         connectJob?.cancel()
@@ -340,7 +343,7 @@ class WebRtcCameraClient(
         params: Map<String, Any> = emptyMap(),
     ): Boolean {
         if (closed || paused) return false
-        val socket = ws ?: return false
+        val socket = ws
         val ch = activePtzChannel()
         val payload = runCatching {
             UdcpProtocol.buildCtrlCommandJson(
@@ -349,8 +352,19 @@ class WebRtcCameraClient(
                 channel = ch.orEmpty(),
                 params = params,
             )
-        }.getOrNull() ?: return false
-        return runCatching { socket.send(payload.toString()) }.getOrDefault(false)
+        }.getOrNull()
+        val sent = socket != null && payload != null &&
+            runCatching { socket.send(payload.toString()) }.getOrDefault(false)
+        if (!sent) {
+            // The chips stay on screen while the connection is down, so a tap that reached nobody has to say so.
+            _state.update {
+                it.copy(
+                    ctrlNotice = "The control was not sent because the connection was down. Please try again.",
+                    ctrlNoticeIsError = true,
+                )
+            }
+        }
+        return sent
     }
 
     fun clearLiveEvents() {

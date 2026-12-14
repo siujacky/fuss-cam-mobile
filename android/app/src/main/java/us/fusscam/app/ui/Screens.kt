@@ -194,6 +194,8 @@ fun SignInScreen(
             }.onFailure { err ->
                 statusText = null
                 errorText = AuthProtocol.describe(err, "Failed to send OTP")
+                // The code asked for moments ago can still be valid: show the field so it can be entered.
+                if (AuthProtocol.isCooldown(err)) step = "otp"
             }
             if (tokenConsumed) {
                 prefetchFormTokenAsync()
@@ -256,7 +258,7 @@ fun SignInScreen(
                 } else {
                     OutlinedTextField(
                         value = otpCode,
-                        onValueChange = { otpCode = it.filter(Char::isDigit).take(6); errorText = null },
+                        onValueChange = { otpCode = AuthProtocol.normalizeOtpInput(it); errorText = null },
                         label = { Text("6-Digit Verification Code") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),

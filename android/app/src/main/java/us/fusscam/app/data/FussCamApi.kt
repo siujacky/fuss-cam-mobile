@@ -225,7 +225,25 @@ class FussCamApi(private val store: SessionStore) {
         store.token = token
         store.userHash = userHash
         store.emailHint = res.optStringSafe("email_hint", "")
-        return getMe()
+        // The code is spent once the server accepts it. If the profile cannot be loaded right now (timeout, 5xx),
+        // sign-in has still succeeded: failing here would send the person back to verify a code that no longer
+        // exists. The caller reloads the profile (MainActivity.refreshCloud). A rejected token stays an error.
+        return try {
+            getMe()
+        } catch (e: IOException) {
+            if (e is ApiException && e.statusCode == 401) throw e
+            UserProfile(
+                userHash = userHash,
+                emailHint = store.emailHint,
+                isVip = false,
+                isOwner = false,
+                allowTurn = false,
+                allowWsFmp4 = false,
+                dailyMinutesLimit = 0,
+                usedSecToday = 0,
+                remainingSecToday = 0,
+            )
+        }
     }
 
     suspend fun getMe(): UserProfile {

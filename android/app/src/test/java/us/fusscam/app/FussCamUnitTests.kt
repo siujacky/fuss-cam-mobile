@@ -792,6 +792,8 @@ class FussCamUnitTests {
     fun udcpCtrlCommandOmitsChannelWhenBlank() {
         val noChannel = UdcpProtocol.buildCtrlCommandJson("siren", "r1", "", mapOf("on" to true))
         assertFalse(noChannel.has("channel"))
+        // What sendDeviceControl passes when no channel is active must not become a channel of spaces either.
+        assertFalse(UdcpProtocol.buildCtrlCommandJson("siren", "r3", "   ").has("channel"))
         val withChannel = UdcpProtocol.buildCtrlCommandJson("siren", "r2", "yard")
         assertEquals("yard", withChannel.getString("channel"))
     }
@@ -841,8 +843,17 @@ class FussCamUnitTests {
             assertTrue(code, advice(code).length > 20)
         }
         assertEquals("Sign-in failed. Please try again.", AuthProtocol.friendlyError(""))
-        // A hostile or broken reply must not flood the screen.
+        // A hostile or broken reply must not flood the screen, with or without spaces in it.
         assertTrue(serverError("x".repeat(5000)).length < 200)
+        assertTrue(serverError("x y".repeat(2000)).length < 200)
+        // An error field that is a phrase is still a code: it gets advice and stays visible.
+        assertTrue(serverError("email and code required", 400).endsWith(" (email and code required)"))
+        // A written message can quote a reason taken from the reply, so it is capped as well.
+        val longReason = "r".repeat(5000)
+        assertTrue(
+            AuthProtocol.friendlyError(longReason, "Email delivery failed ($longReason). Please try again later.", 502)
+                .length < 300
+        )
     }
 
     @Test
@@ -856,7 +867,11 @@ class FussCamUnitTests {
         assertEquals(wait, advice("subnet_rate_limited", 429))
         assertEquals(wait, advice("ip_verify_locked", 429))
         assertTrue(wait.contains("15 minutes"))
-        assertTrue(advice("email_daily_limit_reached", 429).contains("tomorrow", ignoreCase = true))
+        // The server's day is the UTC day, so the wait is given as a length of time, not as "tomorrow".
+        val daily = advice("email_daily_limit_reached", 429)
+        assertEquals(daily, advice("device_daily_limit_reached", 429))
+        assertTrue(daily.contains("24 hours", ignoreCase = true))
+        assertFalse(daily.contains("tomorrow", ignoreCase = true))
 
         val wrongCode = advice("otp_invalid", 401)
         assertEquals(wrongCode, advice("otp_not_found", 401))
@@ -873,8 +888,13 @@ class FussCamUnitTests {
         assertTrue(locked.contains("request a new code", ignoreCase = true))
         assertFalse(locked.contains("wait", ignoreCase = true))
 
-        // A code went out moments ago: the person should look for it.
-        assertTrue(advice("otp_cooldown_active", 429).contains("just sent", ignoreCase = true))
+        // A code was asked for moments ago: the person should look for it. The server does not know
+        // whether it arrived or is still unused, so the sentence must not claim that one was sent.
+        val cooldown = advice("otp_cooldown_active", 429)
+        assertTrue(cooldown.contains("already requested", ignoreCase = true))
+        assertTrue(cooldown.contains("check your email", ignoreCase = true))
+        assertTrue(cooldown.contains("wait", ignoreCase = true))
+        assertFalse(cooldown.contains("sent", ignoreCase = true))
 
         // Service-wide email limits are not the person's doing.
         val paused = advice("monthly_hard_cap_reached", 429)
@@ -896,10 +916,51 @@ class FussCamUnitTests {
         val sendFailed = "Email delivery failed (send_failed). Please try again later."
         assertEquals(sendFailed, AuthProtocol.friendlyError("send_failed", sendFailed, 502))
 
+        // A refused address is the exception: "try again later" is wrong advice for it.
+        val rejected = AuthProtocol.friendlyError(
+            "recipient_rejected", "Email delivery failed (recipient_rejected). Please try again later.", 502,
+        )
+        assertEquals(advice("domain_no_mx", 400), rejected.substringBeforeLast(" ("))
+        assertTrue(rejected.endsWith(" (recipient_rejected)"))
+
         // "HTTP 502" is the client's stand-in for a reply with no JSON body, not a written message.
         val bare = AuthProtocol.friendlyError("http_502", "HTTP 502", 502)
         assertTrue(bare.contains("server", ignoreCase = true))
         assertTrue(bare.endsWith(" (http_502)"))
+    }
+
+    @Test
+    fun authFriendlyErrorReadsABodylessReplyByItsStatus() {
+        fun bare(status: Int) = AuthProtocol.describe(ApiException(status, "http_$status", "HTTP $status"), "Failed to send OTP")
+
+        // Only a 5xx is the server failing.
+        assertTrue(bare(503).contains("server had a problem", ignoreCase = true))
+        // A block page or a rate limit from in front of the server is not a reason to retry shortly.
+        assertEquals(advice("automated_client_blocked"), bare(403).substringBeforeLast(" ("))
+        assertEquals(advice("ip_rate_limited", 429), bare(429).substringBeforeLast(" ("))
+        for (status in listOf(301, 400, 401, 404)) {
+            assertFalse("$status", bare(status).contains("server had a problem", ignoreCase = true))
+            assertTrue("$status", bare(status).endsWith(" (http_$status)"))
+        }
+        // The status is read from the code itself, so it does not depend on the caller passing it.
+        assertTrue(AuthProtocol.friendlyError("http_502").contains("server had a problem", ignoreCase = true))
+    }
+
+    @Test
+    fun authCooldownIsRecognisedSoTheCodeFieldCanBeShown() {
+        assertTrue(AuthProtocol.isCooldown(ApiException(429, "otp_cooldown_active", "otp_cooldown_active")))
+        assertFalse(AuthProtocol.isCooldown(ApiException(429, "email_rate_limited", "email_rate_limited")))
+        assertFalse(AuthProtocol.isCooldown(java.io.IOException("otp_cooldown_active")))
+    }
+
+    @Test
+    fun otpInputKeepsOnlyDigitsAndTurnsThemIntoAsciiDigits() {
+        assertEquals("123456", AuthProtocol.normalizeOtpInput("123456"))
+        assertEquals("123456", AuthProtocol.normalizeOtpInput(" 12-34 56 78"))
+        assertEquals("", AuthProtocol.normalizeOtpInput("abc"))
+        // Persian and Arabic-Indic keypads: the server compares the code as typed, and it only issues ASCII digits.
+        assertEquals("123456", AuthProtocol.normalizeOtpInput("\u06F1\u06F2\u06F3\u06F4\u06F5\u06F6"))
+        assertEquals("123456", AuthProtocol.normalizeOtpInput("\u0661\u0662\u0663\u0664\u0665\u0666"))
     }
 
     @Test
@@ -913,7 +974,17 @@ class FussCamUnitTests {
         assertEquals(AuthProtocol.friendlyError("internal_error", "internal_error", 500), serverDown)
         assertNotEquals(AuthProtocol.friendlyError("internal_error", "internal_error"), serverDown)
 
+        // Code and message differ here, so this fails if describe() ever passes them the wrong way round.
+        val delivery = "Email delivery failed (send_failed). Please try again later."
+        assertEquals(delivery, AuthProtocol.describe(ApiException(502, "send_failed", delivery), "Failed to send OTP"))
+        assertTrue(
+            AuthProtocol.describe(ApiException(0, "invalid_gate", "Invalid Anubis gate response"), "Failed to send OTP")
+                .contains("out of date", ignoreCase = true)
+        )
+
         assertEquals("timeout", AuthProtocol.describe(java.io.IOException("timeout"), "Failed to send OTP"))
         assertEquals("Failed to send OTP", AuthProtocol.describe(RuntimeException(), "Failed to send OTP"))
+        // A blank message is no message.
+        assertEquals("Failed to send OTP", AuthProtocol.describe(java.io.IOException("  "), "Failed to send OTP"))
     }
 }
