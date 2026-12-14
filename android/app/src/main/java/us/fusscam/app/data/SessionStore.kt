@@ -9,7 +9,7 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
-class SessionStore(context: Context) {
+class SessionStore(context: Context) : SessionState {
     private val appContext = context.applicationContext
     private val vault: SecretVault? = openVault(appContext)
     private val uiPrefs: SharedPreferences =
@@ -18,7 +18,7 @@ class SessionStore(context: Context) {
     // RAM-only fallback for secrets when Android Keystore is unavailable — never written to plaintext disk.
     private val memorySecrets = ConcurrentHashMap<String, String>()
 
-    val isSecureStorageAvailable: Boolean
+    override val isSecureStorageAvailable: Boolean
         get() = vault != null
 
     init {
@@ -65,19 +65,31 @@ class SessionStore(context: Context) {
         memorySecrets.remove(key)
     }
 
-    var token: String
+    override var token: String
         get() = getSecret("token")
         set(value) = putSecret("token", value)
 
-    var userHash: String
+    override var userHash: String
         get() = getSecret("user_hash")
         set(value) = putSecret("user_hash", value)
 
-    var emailHint: String
+    override var emailHint: String
         get() = getSecret("email_hint")
         set(value) = putSecret("email_hint", value)
 
-    var serverUrl: String
+    override var deviceKeyId: String
+        get() = getSecret("device_key_id")
+        set(value) = putSecret("device_key_id", value)
+
+    override var deviceKeyExpiresAtMs: Long
+        get() = getSecret("device_key_exp_ms").toLongOrNull() ?: 0L
+        set(value) = putSecret("device_key_exp_ms", if (value > 0) value.toString() else "")
+
+    override var deviceKeyNote: String
+        get() = getSecret("device_key_note")
+        set(value) = putSecret("device_key_note", value)
+
+    override var serverUrl: String
         get() {
             val stored = uiPrefs.getString("server_url", null) ?: DEFAULT_SERVER
             val cleaned = stored.trim().trimEnd('/')
@@ -123,7 +135,7 @@ class SessionStore(context: Context) {
      * Returns a persistent, non-PII random 32-hex device fingerprint for v1.1.0 Email OTP risk scoring.
      */
     @Synchronized
-    fun getOrCreateDeviceFp(): String {
+    override fun getOrCreateDeviceFp(): String {
         val existing = uiPrefs.getString("device_fp", null).orEmpty()
         if (FP_HEX_REGEX.matches(existing)) return existing
         val bytes = ByteArray(16)
@@ -134,10 +146,13 @@ class SessionStore(context: Context) {
         return fp
     }
 
-    fun clearSession() {
+    override fun clearSession() {
         removeSecret("token")
         removeSecret("user_hash")
         removeSecret("email_hint")
+        removeSecret("device_key_id")
+        removeSecret("device_key_exp_ms")
+        removeSecret("device_key_note")
     }
 
     fun loadLanProfiles(): List<LanRtspProfile> {
