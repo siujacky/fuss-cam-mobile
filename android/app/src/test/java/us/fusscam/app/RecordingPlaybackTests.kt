@@ -96,6 +96,8 @@ class RecordingPlaybackTests {
         val start = ms("2026-12-15T10:00:01Z")
         assertEquals(ms("2026-12-15T10:00:02Z"), RecProtocol.nextPieceStartMs(start, 0.4, listOf(morning)))
         assertEquals(ms("2026-12-15T10:00:02Z"), RecProtocol.nextPieceStartMs(start, Double.NaN, listOf(morning)))
+        // An absurd length from the NVR must not wrap around to the start of the day.
+        assertNull(RecProtocol.nextPieceStartMs(start, 1e300, listOf(morning, noon)))
     }
 
     @Test

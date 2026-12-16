@@ -374,7 +374,8 @@ object RecProtocol {
      * again. Returns null when nothing is recorded after it.
      */
     fun nextPieceStartMs(pieceStartMs: Long, pieceDurationSec: Double, spans: List<RecordingSpan>): Long? {
-        val stepMs = (pieceDurationSec * 1000.0).toLong().coerceAtLeast(1000L)
+        // At most a day, so a nonsense length cannot overflow the sum.
+        val stepMs = (pieceDurationSec * 1000.0).toLong().coerceIn(1000L, 86_400_000L)
         return safeStartMs(pieceStartMs + stepMs, spans)
     }
 
