@@ -78,6 +78,13 @@ class RecordingPlaybackTests {
     }
 
     @Test
+    fun piecesLastAtMostTwentySecondsForTheNvrsCurrentLinkProgram() {
+        // It reads a whole clip under one 25 s limit, so longer pieces get cut off.
+        assertEquals(20.0, RecProtocol.DEFAULT_PLAY_DURATION_SEC, 0.0)
+        assertEquals(20.0, RecProtocol.AUTO_ADVANCE_DURATION_SEC, 0.0)
+    }
+
+    @Test
     fun nextPieceAlwaysMovesForward() {
         // A piece reported as lasting under a second, or with no length, must not be asked for again.
         val start = ms("2026-12-15T10:00:01Z")

@@ -196,8 +196,10 @@ data class RecTimelineUiState(
 object RecProtocol {
     const val DATA_CHANNEL_LABEL = "fuss-rec"
     const val MAX_CLIP_BYTES = 32L * 1024L * 1024L
+    // The link program on the NVR reads a whole clip under one 25 s limit, so playback pieces stay
+    // at 20 s or less until every NVR runs the updated one.
     const val DEFAULT_PLAY_DURATION_SEC = 20.0
-    const val AUTO_ADVANCE_DURATION_SEC = 30.0
+    const val AUTO_ADVANCE_DURATION_SEC = 20.0
     const val EXPORT_CLIP_DURATION_SEC = 30.0
 
     /** Footage can begin up to this long after a span's listed start (see [safeStartMs]). */
