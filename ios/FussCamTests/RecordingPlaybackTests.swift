@@ -80,6 +80,8 @@ final class RecordingPlaybackTests: XCTestCase {
         let start = ms("2026-12-15T10:00:01Z")
         XCTAssertEqual(RecProtocol.nextPieceStartMs(pieceStartMs: start, pieceDurationSec: 0.4, spans: [morning]), ms("2026-12-15T10:00:02Z"))
         XCTAssertEqual(RecProtocol.nextPieceStartMs(pieceStartMs: start, pieceDurationSec: .nan, spans: [morning]), ms("2026-12-15T10:00:02Z"))
+        // An absurd length from the NVR must not wrap around to the start of the day.
+        XCTAssertNil(RecProtocol.nextPieceStartMs(pieceStartMs: start, pieceDurationSec: 1e300, spans: [morning, noon]))
     }
 
     func testPiecesLastAtMostTwentySecondsForTheNvrsCurrentLinkProgram() {
