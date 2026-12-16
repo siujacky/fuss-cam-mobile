@@ -19,8 +19,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -34,9 +34,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
 import us.fusscam.app.data.ApiException
+import us.fusscam.app.data.AuthProtocol
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.FussCamApi
 import us.fusscam.app.data.LiveWatcher
+import us.fusscam.app.data.RootScreen
+import us.fusscam.app.data.SessionRestore
 import us.fusscam.app.data.SessionStore
 import us.fusscam.app.data.UserProfile
 import us.fusscam.app.data.WallSource
@@ -48,12 +51,14 @@ import us.fusscam.app.ui.CamerasScreen
 import us.fusscam.app.ui.FussCamTheme
 import us.fusscam.app.ui.LanRtspScreen
 import us.fusscam.app.ui.LocalApplePalette
+import us.fusscam.app.ui.SessionRestoreScreen
 import us.fusscam.app.ui.ShareScreen
 import us.fusscam.app.ui.SignInScreen
 import us.fusscam.app.ui.WallPlayerScreen
 
 class MainActivity : ComponentActivity() {
     private val deepLinkState = mutableStateOf<Pair<String, String>?>(null)
+    private var sessionStore: SessionStore? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,6 +66,8 @@ class MainActivity : ComponentActivity() {
         captureDeepLink(intent)
 
         val store = SessionStore(applicationContext)
+        sessionStore = store
+        applyDebugExtras(intent)
         val api = FussCamApi(store)
 
         setContent {
@@ -91,6 +98,26 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         captureDeepLink(intent)
+        applyDebugExtras(intent)
+    }
+
+    /**
+     * Debug builds only; release builds ignore both.
+     * `--ez debug_expire_token true` makes the saved session look expired, so that the silent renewal can be
+     * drilled on a real device without waiting a day.
+     * `--ez debug_break_device_key true` also makes this device's key one the server has never seen, so that
+     * the renewal is refused for good: the drill for "day 30" and for a device signed out from elsewhere.
+     */
+    private fun applyDebugExtras(intent: Intent?) {
+        if (!BuildConfig.DEBUG) return
+        val store = sessionStore ?: return
+        if (intent == null || store.token.isBlank()) return
+        if (intent.getBooleanExtra("debug_expire_token", false)) {
+            store.token = "v1.expired.debug"
+        }
+        if (intent.getBooleanExtra("debug_break_device_key", false) && store.deviceKeyId.isNotBlank()) {
+            store.deviceKeyId = "0".repeat(32)
+        }
     }
 
     private fun captureDeepLink(intent: Intent?) {
@@ -120,21 +147,32 @@ private fun FussCamRootApp(
     var watchers by remember { mutableStateOf<List<LiveWatcher>>(emptyList()) }
     var lanProfiles by remember { mutableStateOf(store.loadLanProfiles()) }
     var loadingCams by remember { mutableStateOf(false) }
+    // Why the profile could not be loaded although a session is saved; null while there is nothing to report.
+    var cloudLoadError by remember { mutableStateOf<String?>(null) }
     var tab by remember { mutableIntStateOf(0) }
     var offlineLanMode by remember { mutableStateOf(false) }
     var activeWallSources by remember { mutableStateOf<List<WallSource>?>(null) }
+    // Watched, unlike the saved token itself: when the session is cleared while no profile is loaded (a refusal
+    // at start, or Sign Out on the reconnect screen) nothing else changes that would redraw the root screen.
+    val hasStoredSession by api.hasSession.collectAsState()
 
     fun toast(msg: String) {
         scope.launch { snackbar.showSnackbar(msg) }
     }
 
-    fun handleUnauthorized() {
-        store.clearSession()
+    fun showSignedOut() {
         profile = null
         cameras = emptyList()
         watchers = emptyList()
-        activeWallSources = null
+        cloudLoadError = null
         tab = 0
+    }
+
+    fun handleUnauthorized() {
+        // Renewal has already been tried by the time a 401 reaches the screens: this session is over.
+        api.clearLocalSession()
+        showSignedOut()
+        activeWallSources = null
         toast("Session expired — please sign in again")
     }
 
@@ -157,21 +195,29 @@ private fun FussCamRootApp(
                 } else emptyList()
                 Triple(me, cams, watch)
             }.onSuccess { (me, cams, watch) ->
+                // Signed out while this was on its way: there is no session left to show a profile for, and
+                // showing one would bring the signed-in screens back with nothing behind them.
+                if (!api.hasSession.value) return@onSuccess
                 profile = me
                 cameras = cams
                 watchers = watch
+                cloudLoadError = null
             }.onFailure { err ->
+                // Likewise: after a sign-out, a refused call is the sign-out itself, not an expired session.
+                if (!api.hasSession.value) return@onFailure
                 if (err is ApiException && err.statusCode == 401) {
                     handleUnauthorized()
+                } else if (profile == null) {
+                    // Still signed in; the server just could not be reached. The reconnect screen says so.
+                    cloudLoadError = AuthProtocol.describe(err, "Could not reach Fuss-Cam")
                 }
             }
             loadingCams = false
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (store.token.isNotBlank()) refreshCloud()
-    }
+    // Nothing is loaded from here at start. With a saved session the reconnect screen is the first thing shown,
+    // and it starts the load (SessionRestoreScreen): one place, so the profile is never loaded twice at start.
 
     val wallSources = activeWallSources
     val view = LocalView.current
@@ -198,6 +244,11 @@ private fun FussCamRootApp(
     }
 
     val me = profile
+    val rootScreen = SessionRestore.screenFor(
+        hasProfile = me != null,
+        hasStoredSession = hasStoredSession,
+        offlineLanMode = offlineLanMode,
+    )
     val badgeText = when {
         me == null && offlineLanMode -> "LAN RTSP"
         me == null -> "Zero-PII"
@@ -252,7 +303,7 @@ private fun FussCamRootApp(
                     .fillMaxWidth()
             ) {
                 when {
-                    me == null && offlineLanMode -> {
+                    me == null && rootScreen == RootScreen.LAN -> {
                         BackHandler { offlineLanMode = false }
                         LanRtspScreen(
                             profiles = lanProfiles,
@@ -268,6 +319,20 @@ private fun FussCamRootApp(
                                 }
                             },
                             onBackToSignIn = { offlineLanMode = false },
+                        )
+                    }
+                    me == null && rootScreen == RootScreen.RESTORING -> {
+                        SessionRestoreScreen(
+                            loading = loadingCams,
+                            error = cloudLoadError,
+                            onRetry = ::refreshCloud,
+                            onOpenOfflineLanWall = { offlineLanMode = true },
+                            onSignOut = {
+                                scope.launch {
+                                    api.signOut()
+                                    showSignedOut()
+                                }
+                            },
                         )
                     }
                     me == null -> {
@@ -333,13 +398,18 @@ private fun FussCamRootApp(
                         AccountScreen(
                             profile = me,
                             store = store,
+                            api = api,
                             onSignOut = {
-                                store.clearSession()
-                                profile = null
-                                cameras = emptyList()
-                                watchers = emptyList()
-                                tab = 0
+                                scope.launch {
+                                    api.signOut()
+                                    showSignedOut()
+                                }
                             },
+                            onSignedOutEverywhere = { message ->
+                                showSignedOut()
+                                toast(message)
+                            },
+                            onUnauthorized = ::handleUnauthorized,
                             onMessage = ::toast,
                         )
                     }

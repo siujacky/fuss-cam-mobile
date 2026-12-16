@@ -965,10 +965,25 @@ struct ShareTabView: View {
 struct AccountTabView: View {
     let profile: UserProfile
     let store: KeychainStore
+    let api: FussCamAPI
     let onSignOut: () -> Void
+    let onSignedOutEverywhere: (String) -> Void
+    let onUnauthorized: () -> Void
     let onBanner: (String) -> Void
 
     @AppStorage("fc_theme_mode") private var themeMode: String = "system"
+    @State private var showSignOutAll = false
+    @State private var removePasskeys = false
+    @State private var signingOutAll = false
+
+    /// How long this device stays signed in, or why it only has 24 hours.
+    private var signedInCaption: String {
+        DeviceKeyProtocol.signedInCaption(
+            expiresAt: store.deviceKeyExpiresAt,
+            note: store.deviceKeyNote,
+            timeZone: .current
+        )
+    }
 
     var body: some View {
         NavigationView {
@@ -1015,12 +1030,148 @@ struct AccountTabView: View {
                     }
                 }
 
-                Section {
+                Section(footer: Text(signedInCaption)) {
                     Button("Sign Out", role: .destructive, action: onSignOut)
+                    Button("Sign Out All Devices", role: .destructive) {
+                        removePasskeys = false
+                        showSignOutAll = true
+                    }
                 }
             }
             .navigationTitle("Account")
+            .sheet(isPresented: $showSignOutAll) {
+                NavigationView {
+                    Form {
+                        Section(
+                            footer: Text("Every phone, tablet and browser signed in to this account will have to sign in again.")
+                        ) {
+                            Toggle("Also remove all passkeys", isOn: $removePasskeys)
+                        }
+                    }
+                    .navigationTitle("Sign out all devices?")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { showSignOutAll = false }
+                                .disabled(signingOutAll)
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Sign Out All", role: .destructive) { signOutEverywhere() }
+                                .disabled(signingOutAll)
+                        }
+                    }
+                }
+                .navigationViewStyle(.stack)
+                .interactiveDismissDisabled(signingOutAll)
+            }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func signOutEverywhere() {
+        guard !signingOutAll else { return }
+        signingOutAll = true
+        let alsoPasskeys = removePasskeys
+        Task {
+            do {
+                let result = try await api.signOutEverywhere(removePasskeys: alsoPasskeys)
+                let message = DeviceKeyProtocol.signedOutEverywhereMessage(
+                    passkeysLeft: result.left,
+                    passkeysRemoved: result.removed
+                )
+                await MainActor.run {
+                    signingOutAll = false
+                    showSignOutAll = false
+                    onSignedOutEverywhere(message)
+                }
+            } catch FussCamAPIError.httpError(let statusCode, _) where statusCode == 401 {
+                await MainActor.run {
+                    signingOutAll = false
+                    showSignOutAll = false
+                }
+                onUnauthorized()
+            } catch {
+                // Nothing was signed out: say so, and leave this device as it is.
+                await MainActor.run {
+                    signingOutAll = false
+                    showSignOutAll = false
+                }
+                onBanner("Could not sign out other devices: \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+/// Shown when a session is saved but the profile has not loaded. The person is still signed in; the server
+/// has simply not answered yet. The screen starts the loading when it appears and keeps trying while it
+/// fails, because a tablet on a wall has nobody to tap Retry.
+struct SessionRestoreView: View {
+    let loading: Bool
+    let errorText: String?
+    let onRetry: () -> Void
+    let onOfflineLan: () -> Void
+    let onSignOut: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color(.systemGroupedBackground).ignoresSafeArea()
+
+            VStack(spacing: 12) {
+                if let reason = errorText {
+                    Text("Can't reach Fuss-Cam")
+                        .font(.title2.bold())
+                    Text("You're still signed in on this device.")
+                    Text(reason)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+
+                    Button(action: onRetry) {
+                        Text(loading ? "Trying…" : "Retry")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 0.0, green: 0.443, blue: 0.89))
+                    .clipShape(Capsule())
+                    .disabled(loading)
+                    .padding(.top, 8)
+
+                    Button(action: onOfflineLan) {
+                        Label("Local LAN RTSP Wall", systemImage: "square.grid.2x2")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.bordered)
+                    .clipShape(Capsule())
+
+                    Button("Sign Out", role: .destructive, action: onSignOut)
+                        .padding(.top, 4)
+                } else {
+                    ProgressView()
+                    Text("Connecting to Fuss-Cam…")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: 480)
+        }
+        .onAppear {
+            // Never left waiting for nothing: when no attempt is on its way and none has failed, start one.
+            // That is the case at the start of the app, and after a sign-in whose profile could not be loaded.
+            if !loading && errorText == nil {
+                onRetry()
+            }
+        }
+        .task(id: errorText != nil) {
+            // Only while the error is showing. Leaving this screen, or the error clearing, ends the loop.
+            guard errorText != nil else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if Task.isCancelled { break }
+                onRetry()
+            }
+        }
     }
 }

@@ -627,7 +627,7 @@ private struct CloudWebRTCTileView: View {
                     }
                 }
 
-                if isFocused && (client.effectiveDeviceCaps != nil || !client.liveEvents.isEmpty) {
+                if isSingleView && (client.effectiveDeviceCaps != nil || !client.liveEvents.isEmpty) {
                     DeviceControlsBarView(
                         caps: client.effectiveDeviceCaps,
                         state: client.effectiveDeviceState,

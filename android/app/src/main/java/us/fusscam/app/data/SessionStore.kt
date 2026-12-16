@@ -2,93 +2,117 @@ package us.fusscam.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
 import us.fusscam.app.BuildConfig
+import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
-class SessionStore(context: Context) {
+class SessionStore(context: Context) : SessionState {
     private val appContext = context.applicationContext
-    private val securePrefs: SharedPreferences? = createEncryptedPrefs(appContext)
     private val uiPrefs: SharedPreferences =
         appContext.getSharedPreferences("fusscam_ui_prefs", Context.MODE_PRIVATE)
+    private val vault: SecretVault? = openVault(appContext)
 
     // RAM-only fallback for secrets when Android Keystore is unavailable — never written to plaintext disk.
     private val memorySecrets = ConcurrentHashMap<String, String>()
 
-    val isSecureStorageAvailable: Boolean
-        get() = securePrefs != null
+    override val isSecureStorageAvailable: Boolean
+        get() = vault != null
 
     init {
         // Always remove any legacy plaintext fallback file from earlier builds.
         runCatching { appContext.deleteSharedPreferences(LEGACY_FALLBACK_PREFS) }
+        // Up to 1.1.x the secrets were kept by the androidx security-crypto library, which Google has since
+        // withdrawn. Its file and its master key are not read any more; what is left of them is removed.
+        runCatching { appContext.deleteSharedPreferences(LEGACY_SECURE_PREFS) }
+        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(LEGACY_MASTER_KEY_ALIAS) }
     }
 
-    private fun createEncryptedPrefs(context: Context): SharedPreferences? {
-        fun open(): SharedPreferences {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            return EncryptedSharedPreferences.create(
-                context,
-                SECURE_PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-            )
-        }
-        return try {
-            open()
-        } catch (_: Throwable) {
-            // Attempt one clean reset of a corrupted EncryptedSharedPreferences file before falling back to RAM-only.
-            runCatching { context.deleteSharedPreferences(SECURE_PREFS_NAME) }
-            runCatching { open() }.getOrNull()
-        }
+    /**
+     * Opens the encrypted secrets. When the key store does not answer, even at the second try, this
+     * returns null and the secrets live in memory for this run only: the file on disk is left exactly as
+     * it is, so the next start finds everything again.
+     */
+    private fun openVault(context: Context): SecretVault? {
+        val file = SharedPreferencesFile(context.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE))
+        // Starts in a row at which the key store said the storage key was missing although values were saved.
+        val startsWithoutKey = uiPrefs.getInt(KEY_MISSING_STARTS, 0)
+        var countedThisStart = false
+        var resetThisStart = false
+        val source = StorageKeySource(
+            find = { AndroidStorageKey.find() },
+            create = { AndroidStorageKey.create() },
+            mayCreate = { StorageKeyPolicy.mayCreate(file.names().size, startsWithoutKey) },
+            onMissing = {
+                if (!countedThisStart) {
+                    countedThisStart = true
+                    uiPrefs.edit().putInt(KEY_MISSING_STARTS, startsWithoutKey + 1).apply()
+                }
+            },
+            onFound = {
+                if (!resetThisStart && startsWithoutKey != 0) {
+                    resetThisStart = true
+                    uiPrefs.edit().remove(KEY_MISSING_STARTS).apply()
+                }
+            },
+        )
+        return openWithRetry(
+            open = {
+                val cipher = AesGcmValueCipher { source.key() }
+                // A fresh install has nothing to decrypt, so ask the key store one question it must be able to answer.
+                val probe = "probe".toByteArray(Charsets.UTF_8)
+                check(cipher.decrypt(cipher.encrypt(probe, probe), probe).contentEquals(probe))
+                SecretVault.open(file, cipher)
+            },
+            pause = { Thread.sleep(150) },
+        )
     }
 
-    private fun getSecret(key: String): String {
-        val sp = securePrefs
-        return if (sp != null) {
-            sp.getString(key, "") ?: ""
-        } else {
-            memorySecrets[key] ?: ""
-        }
-    }
+    private fun getSecret(key: String): String = vault?.get(key) ?: memorySecrets[key].orEmpty()
 
     private fun putSecret(key: String, value: String) {
-        val sp = securePrefs
-        if (sp != null) {
-            sp.edit().putString(key, value).apply()
+        val v = vault
+        if (v != null) {
+            v.put(key, value)
         } else {
             if (value.isEmpty()) memorySecrets.remove(key) else memorySecrets[key] = value
         }
     }
 
     private fun removeSecret(key: String) {
-        securePrefs?.edit()?.remove(key)?.apply()
+        vault?.remove(key)
         memorySecrets.remove(key)
     }
 
-    var token: String
+    override var token: String
         get() = getSecret("token")
         set(value) = putSecret("token", value)
 
-    var userHash: String
+    override var userHash: String
         get() = getSecret("user_hash")
         set(value) = putSecret("user_hash", value)
 
-    var emailHint: String
+    override var emailHint: String
         get() = getSecret("email_hint")
         set(value) = putSecret("email_hint", value)
 
-    var serverUrl: String
+    override var deviceKeyId: String
+        get() = getSecret("device_key_id")
+        set(value) = putSecret("device_key_id", value)
+
+    override var deviceKeyExpiresAtMs: Long
+        get() = getSecret("device_key_exp_ms").toLongOrNull() ?: 0L
+        set(value) = putSecret("device_key_exp_ms", if (value > 0) value.toString() else "")
+
+    override var deviceKeyNote: String
+        get() = getSecret("device_key_note")
+        set(value) = putSecret("device_key_note", value)
+
+    override var serverUrl: String
         get() {
-            val stored = securePrefs?.getString("server_url", null)
-                ?: uiPrefs.getString("server_url", null)
-                ?: DEFAULT_SERVER
+            val stored = uiPrefs.getString("server_url", null) ?: DEFAULT_SERVER
             val cleaned = stored.trim().trimEnd('/')
             return if (WallStateLogic.isValidServerUrl(cleaned, allowHttpForDebug = BuildConfig.DEBUG)) {
                 cleaned
@@ -102,14 +126,11 @@ class SessionStore(context: Context) {
                 "Server URL must use https://"
             }
             uiPrefs.edit().putString("server_url", cleaned).apply()
-            securePrefs?.edit()?.putString("server_url", cleaned)?.apply()
         }
 
     var aspectMode: AspectMode
         get() {
-            val raw = uiPrefs.getString("aspect_mode", null)
-                ?: securePrefs?.getString("aspect_mode", null)
-                ?: "FIT"
+            val raw = uiPrefs.getString("aspect_mode", null) ?: "FIT"
             return runCatching { AspectMode.valueOf(raw) }.getOrDefault(AspectMode.FIT)
         }
         set(value) {
@@ -118,9 +139,7 @@ class SessionStore(context: Context) {
 
     var wallLayout: WallLayout
         get() {
-            val raw = uiPrefs.getString("wall_layout", null)
-                ?: securePrefs?.getString("wall_layout", null)
-                ?: "QUAD"
+            val raw = uiPrefs.getString("wall_layout", null) ?: "QUAD"
             return runCatching { WallLayout.valueOf(raw) }.getOrDefault(WallLayout.QUAD)
         }
         set(value) {
@@ -128,9 +147,7 @@ class SessionStore(context: Context) {
         }
 
     var themeMode: String
-        get() = uiPrefs.getString("theme_mode", null)
-            ?: securePrefs?.getString("theme_mode", null)
-            ?: "system"
+        get() = uiPrefs.getString("theme_mode", null) ?: "system"
         set(value) {
             uiPrefs.edit().putString("theme_mode", value).apply()
         }
@@ -139,26 +156,24 @@ class SessionStore(context: Context) {
      * Returns a persistent, non-PII random 32-hex device fingerprint for v1.1.0 Email OTP risk scoring.
      */
     @Synchronized
-    fun getOrCreateDeviceFp(): String {
-        val existing = securePrefs?.getString("device_fp", null)
-            ?: uiPrefs.getString("device_fp", null)
-            ?: ""
+    override fun getOrCreateDeviceFp(): String {
+        val existing = uiPrefs.getString("device_fp", null).orEmpty()
         if (FP_HEX_REGEX.matches(existing)) return existing
         val bytes = ByteArray(16)
         SecureRandom().nextBytes(bytes)
         val fp = bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-        if (securePrefs != null) {
-            securePrefs.edit().putString("device_fp", fp).apply()
-        } else {
-            uiPrefs.edit().putString("device_fp", fp).apply()
-        }
+        // A random label for this install, not a secret: it sits with the other plain settings.
+        uiPrefs.edit().putString("device_fp", fp).apply()
         return fp
     }
 
-    fun clearSession() {
+    override fun clearSession() {
         removeSecret("token")
         removeSecret("user_hash")
         removeSecret("email_hint")
+        removeSecret("device_key_id")
+        removeSecret("device_key_exp_ms")
+        removeSecret("device_key_note")
     }
 
     fun loadLanProfiles(): List<LanRtspProfile> {
@@ -206,7 +221,10 @@ class SessionStore(context: Context) {
 
     companion object {
         const val DEFAULT_SERVER = "https://fuss-cam.us"
-        private const val SECURE_PREFS_NAME = "fusscam_secure_prefs"
+        private const val VAULT_PREFS = "fusscam_vault"
+        private const val KEY_MISSING_STARTS = "storage_key_missing_starts"
+        private const val LEGACY_SECURE_PREFS = "fusscam_secure_prefs"
+        private const val LEGACY_MASTER_KEY_ALIAS = "_androidx_security_master_key_"
         private const val LEGACY_FALLBACK_PREFS = "fusscam_prefs_fallback"
         private val FP_HEX_REGEX = Regex("^[0-9a-f]{32}$")
     }

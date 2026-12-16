@@ -2,6 +2,7 @@ package us.fusscam.app.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
 import java.time.Instant
@@ -1404,4 +1405,196 @@ object UdcpProtocol {
         "camera_unreachable" -> "Device did not respond"
         else -> fallbackMsg.ifBlank { "Control failed" }
     }
+}
+
+object AuthProtocol {
+    /**
+     * Turns a sign-in error into a sentence a person can act on, followed by the machine code in
+     * parentheses so the failure can still be traced.
+     *
+     * [errorCode] is the machine code: the `error` field of a fuss-cam.us reply (for example
+     * `missing_form_token`, `otp_invalid`, `ip_rate_limited`) or a client-side code from [FussCamApi].
+     * [fallbackMsg] is the exception's message. For server replies it only repeats the code.
+     * [statusCode] is the HTTP status, or 0 for an error raised by the app itself.
+     *
+     * The sentences are default wording, grouped by what the server did (see the worker's
+     * `index.ts`, `abuse.ts` and `registry_do.ts`). The wording has not been reviewed by the owner.
+     */
+    fun friendlyError(errorCode: String, fallbackMsg: String = "", statusCode: Int = 0): String {
+        val code = errorCode.trim().lowercase(Locale.US)
+        if (code.isEmpty()) {
+            return fallbackMsg.trim().take(MAX_SHOWN_MESSAGE_CHARS).ifEmpty { "Sign-in failed. Please try again." }
+        }
+        // Not a sentence if it only repeats the code: "missing_form_token", or "HTTP 502" for http_502.
+        // Both sides are compared with spaces folded, so a code that itself contains spaces still counts as a repeat.
+        val written = fallbackMsg.trim()
+            .takeIf { it.isNotEmpty() && it.lowercase(Locale.US).replace(' ', '_') != code.replace(' ', '_') }
+        // "http_NNN" stands for a reply with no JSON body, so its status is the only meaning it has.
+        val bareStatus = if (code.startsWith("http_")) code.substring(5).toIntOrNull() else null
+        val advice = when {
+            code in APP_OUTDATED_CODES ->
+                "This version of Fuss-Cam is out of date. Please update the app, then sign in again."
+            // The mail server refused the address. Trying again cannot help, and the server pauses a whole
+            // domain after three such failures, so this must not read as "try again later".
+            code == "recipient_rejected" -> EMAIL_PROBLEM_ADVICE
+            written != null -> return written.take(MAX_SHOWN_MESSAGE_CHARS)
+            code in REDO_CHECK_CODES ->
+                "The security check needs to be redone. Please try again."
+            code in WRONG_CODE_CODES ->
+                "That code is wrong or has expired. Use the newest email, or request a new code."
+            code == "otp_locked" ->
+                "Too many wrong codes. Please request a new code."
+            // The server only knows that a code was asked for: it may never have arrived, or may be used up already.
+            code == "otp_cooldown_active" ->
+                "A code was already requested for this address. Check your email for it, or wait a few minutes before asking for another."
+            // The suffix is the meaning here, so a rate limit the server adds later still reads correctly.
+            // A 429 with no JSON body is a rate limit applied in front of the worker.
+            code.endsWith("_rate_limited") || code == "ip_verify_locked" || bareStatus == 429 ->
+                "Too many attempts. Please wait about 15 minutes before trying again."
+            // The server counts by UTC day, so "tomorrow" can come before the limit lifts. A full day is always enough.
+            code.endsWith("_daily_limit_reached") ->
+                "The daily sign-in limit has been reached. Please try again in 24 hours."
+            code in EMAILS_PAUSED_CODES ->
+                "Sign-in emails are paused right now. Please try again later."
+            code in EMAIL_PROBLEM_CODES -> EMAIL_PROBLEM_ADVICE
+            // A 403 with no JSON body is a block page from in front of the worker.
+            code in BLOCKED_CODES || bareStatus == 403 ->
+                "Sign-in was blocked by the security check. Try again later or from another network."
+            // Only a 5xx is the server failing. Any other reply without a JSON body is a refusal, like an unknown code.
+            statusCode in 500..599 || bareStatus in 500..599 ->
+                "The Fuss-Cam server had a problem. Please try again shortly."
+            // An unknown rejection most likely means the server is newer than this app.
+            else -> "Sign-in was rejected. If this keeps happening, update the app."
+        }
+        return "$advice (${code.take(MAX_SHOWN_CODE_CHARS)})"
+    }
+
+    private const val EMAIL_PROBLEM_ADVICE =
+        "That email address can't receive sign-in codes. Check it, or use a different address."
+
+    /** A reply can carry anything in its error field; this keeps it from flooding the screen. */
+    private const val MAX_SHOWN_CODE_CHARS = 48
+
+    /** The same limit for a written message, which can quote a reason taken from the reply. */
+    private const val MAX_SHOWN_MESSAGE_CHARS = 240
+
+    /**
+     * The server expects something this build does not send, or answered in a shape this build
+     * cannot read (the last two are raised by [FussCamApi] itself): only a newer app can fix it.
+     */
+    private val APP_OUTDATED_CODES = setOf(
+        "missing_form_token", "human_verification_required", "anubis_pow_required", "missing_pow_solution",
+        "invalid_gate", "invalid_verify",
+    )
+
+    /** One-off failures of the form token or proof-of-work; a fresh attempt fetches new ones. */
+    private val REDO_CHECK_CODES = setOf(
+        "form_token_expired", "form_token_ip_mismatch", "form_token_replayed", "form_submitted_too_fast",
+        "invalid_form_token", "invalid_form_token_signature",
+        "pow_challenge_expired", "pow_ip_mismatch", "pow_replayed", "pow_difficulty_insufficient",
+        "pow_insufficient_work", "invalid_pow_challenge", "invalid_pow_signature", "invalid_pow_solution",
+    )
+
+    private val WRONG_CODE_CODES = setOf("otp_invalid", "otp_expired", "otp_not_found")
+
+    /** Service-wide switches and email caps: nothing the person did, and nothing they can change. */
+    private val EMAILS_PAUSED_CODES = setOf(
+        "monthly_hard_cap_reached", "global_daily_email_cap_reached", "email_otp_disabled",
+    )
+
+    private val EMAIL_PROBLEM_CODES = setOf(
+        "invalid_email", "invalid_email_domain", "disposable_email_not_allowed",
+        "email_domain_no_mx", "email_domain_temporarily_paused",
+        "domain_nxdomain", "domain_no_mx", "domain_null_mx",
+    )
+
+    private val BLOCKED_CODES = setOf("automated_client_blocked", "high_risk_blocked", "bot_honeypot_triggered")
+
+    /**
+     * True when the server refused to send a code because one was requested for this address moments
+     * ago. That earlier code can still be valid, so the screen has to offer the field to enter it.
+     */
+    fun isCooldown(err: Throwable): Boolean =
+        err is ApiException && err.errorCode.trim().lowercase(Locale.US) == "otp_cooldown_active"
+
+    /**
+     * What the code field keeps of what was typed: decimal digits only, as ASCII digits, at most six.
+     * A keypad set to Persian or Arabic digits produces characters the server does not recognise as the code.
+     */
+    fun normalizeOtpInput(raw: String): String =
+        raw.mapNotNull { it.digitToIntOrNull()?.digitToChar() }.take(6).joinToString("")
+
+    /** What the sign-in screen shows for a failure: API errors are translated, anything else keeps its own message. */
+    fun describe(err: Throwable, fallback: String): String = when (err) {
+        is ApiException -> friendlyError(err.errorCode, err.message.orEmpty(), err.statusCode)
+        // A blank message would leave the error line empty, as if nothing had gone wrong.
+        else -> err.message?.trim()?.take(MAX_SHOWN_MESSAGE_CHARS)?.ifEmpty { null } ?: fallback
+    }
+}
+
+/**
+ * Readable text for what the server answers outside sign-in: pairing, sharing, starting a stream.
+ * Like [AuthProtocol], it says what the person can do and keeps the server's code in brackets, so that a
+ * message read out over the phone can still be traced to the line that produced it.
+ */
+object ApiErrors {
+    fun friendly(errorCode: String, fallbackMsg: String = "", statusCode: Int = 0): String {
+        val code = errorCode.trim().lowercase(Locale.US)
+        if (code.isEmpty()) {
+            return fallbackMsg.trim().take(MAX_SHOWN_MESSAGE_CHARS).ifEmpty { "The request failed. Please try again." }
+        }
+        // A message that only repeats the code is not a sentence. A real one from the server is used as it is.
+        val written = fallbackMsg.trim()
+            .takeIf { it.isNotEmpty() && it.lowercase(Locale.US).replace(' ', '_') != code.replace(' ', '_') }
+        if (written != null) return written.take(MAX_SHOWN_MESSAGE_CHARS)
+        // "http_NNN" stands for a reply with no JSON body, so its status is the only meaning it has.
+        val bareStatus = if (code.startsWith("http_")) code.substring(5).toIntOrNull() else null
+        val advice = when {
+            code in CODE_NOT_RECOGNISED -> "That code was not recognised. Check it, or ask for a new one."
+            code in CODE_EXPIRED -> "That code has expired. Ask for a new one."
+            code == "share_revoked" -> "That invitation was withdrawn by the camera's owner."
+            code == "recipient_hash_mismatch" ->
+                "That invitation was sent to a different email address. Sign in with that address."
+            code in NO_LONGER_THERE ->
+                "That camera or share no longer exists, or belongs to someone else. Refresh the list."
+            code == "no_camera_access" -> "You no longer have access to this camera."
+            code in RELAY_NOT_AVAILABLE -> "Relay streaming is not available for this account. Direct connection only."
+            code == "daily_quota_exhausted" -> "Today's relay minutes are used up. Direct connection still works."
+            code == "monthly_hard_cap_reached" -> "Relay streaming is paused for the rest of this month."
+            code in TOO_MANY_VIEWERS -> "Too many viewers are connected right now. Try again in a moment."
+            code in CHANNEL_NOT_SHARED -> "That channel is not shared with you."
+            code == "invalid_or_expired_ticket" -> "The connection took too long to start. Please try again."
+            code in EMAIL_ADDRESS_PROBLEM -> "That email address can't receive mail. Check it, or use a different address."
+            code.endsWith("_rate_limited") || bareStatus == 429 -> "Too many attempts. Please wait a little and try again."
+            // Only a 5xx is the server failing. Any other reply it did not explain is a refusal.
+            statusCode in 500..599 || bareStatus in 500..599 -> "The Fuss-Cam server had a problem. Please try again shortly."
+            else -> "The request was refused."
+        }
+        return "$advice (${code.take(MAX_SHOWN_CODE_CHARS)})"
+    }
+
+    /** [fallback] is the caller's own description, used when the failure is neither a server answer nor the network. */
+    fun describe(err: Throwable, fallback: String): String = when (err) {
+        is ApiException -> friendly(err.errorCode, err.message.orEmpty(), err.statusCode)
+        // Java's own text for a network failure ("Unable to resolve host…") helps nobody.
+        is IOException -> "Can't reach Fuss-Cam. Check your connection."
+        else -> fallback
+    }
+
+    private const val MAX_SHOWN_CODE_CHARS = 48
+    private const val MAX_SHOWN_MESSAGE_CHARS = 240
+
+    // The server's "error" field is sometimes a phrase ("pair_code required"); it is matched as it comes.
+    private val CODE_NOT_RECOGNISED = setOf("pair_code_not_found", "invite_not_found", "pair_code required", "invite_code required")
+    private val CODE_EXPIRED = setOf("pair_code_expired", "invite_expired", "share_expired")
+    private val NO_LONGER_THERE = setOf("camera_not_found", "camera_not_found_or_not_owner", "share_not_found")
+    private val RELAY_NOT_AVAILABLE = setOf(
+        "not_vip", "vip_relay_denied", "global_ws_fmp4_disabled", "global_ws_direct_disabled", "global_turn_disabled",
+    )
+    private val TOO_MANY_VIEWERS = setOf("max_concurrent_reached", "room_viewer_limit_reached")
+    private val CHANNEL_NOT_SHARED = setOf("channel_not_allowed", "invalid_channel")
+    private val EMAIL_ADDRESS_PROBLEM = setOf(
+        "invalid_friend_email", "invalid_email", "invalid_email_domain", "disposable_email_not_allowed",
+        "email_domain_no_mx", "domain_nxdomain", "domain_no_mx", "domain_null_mx",
+    )
 }

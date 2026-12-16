@@ -41,6 +41,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -79,9 +80,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import us.fusscam.app.BuildConfig
+import us.fusscam.app.data.ApiErrors
 import us.fusscam.app.R
 import us.fusscam.app.data.AnubisPowSolver
 import us.fusscam.app.data.ApiException
+import us.fusscam.app.data.AuthProtocol
+import us.fusscam.app.data.DeviceKeyProtocol
 import us.fusscam.app.data.CameraItem
 import us.fusscam.app.data.FussCamApi
 import us.fusscam.app.data.LanRtspProfile
@@ -90,6 +95,7 @@ import us.fusscam.app.data.RecProtocol
 import us.fusscam.app.data.RecWindow
 import us.fusscam.app.data.RtspTransport
 import us.fusscam.app.data.SessionStore
+import us.fusscam.app.data.SignedInDevice
 import us.fusscam.app.data.ShareCreateResult
 import us.fusscam.app.data.ShareDuration
 import us.fusscam.app.data.ShareItem
@@ -191,7 +197,9 @@ fun SignInScreen(
                 statusText = "6-digit code sent! Check your email."
             }.onFailure { err ->
                 statusText = null
-                errorText = err.message ?: "Failed to send OTP"
+                errorText = AuthProtocol.describe(err, "Failed to send OTP")
+                // The code asked for moments ago can still be valid: show the field so it can be entered.
+                if (AuthProtocol.isCooldown(err)) step = "otp"
             }
             if (tokenConsumed) {
                 prefetchFormTokenAsync()
@@ -225,6 +233,12 @@ fun SignInScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = p.secondaryLabel,
                 )
+                // Shown so the installed build can be identified at a glance when sign-in misbehaves.
+                Text(
+                    "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = p.secondaryLabel,
+                )
 
                 if (step == "email") {
                     OutlinedTextField(
@@ -248,7 +262,7 @@ fun SignInScreen(
                 } else {
                     OutlinedTextField(
                         value = otpCode,
-                        onValueChange = { otpCode = it.filter(Char::isDigit).take(6); errorText = null },
+                        onValueChange = { otpCode = AuthProtocol.normalizeOtpInput(it); errorText = null },
                         label = { Text("6-Digit Verification Code") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
@@ -266,7 +280,7 @@ fun SignInScreen(
                                     .onSuccess { profile -> onSignedIn(profile) }
                                     .onFailure {
                                         statusText = null
-                                        errorText = it.message ?: "Verification failed"
+                                        errorText = AuthProtocol.describe(it, "Verification failed")
                                     }
                                 busy = false
                             }
@@ -504,7 +518,7 @@ fun CamerasScreen(
                                             .onSuccess { onMessage("Unlinked ${cam.label}"); onRefresh() }
                                             .onFailure { err ->
                                                 if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                                else onMessage("Unlink failed: ${err.message}")
+                                                else onMessage(ApiErrors.describe(err, "Unlink failed"))
                                             }
                                     }
                                 },
@@ -569,7 +583,7 @@ fun CamerasScreen(
                                                 .onSuccess { onMessage("Viewer disconnected"); onRefresh() }
                                                 .onFailure { err ->
                                                     if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                                    else onMessage("Disconnect failed: ${err.message}")
+                                                    else onMessage(ApiErrors.describe(err, "Disconnect failed"))
                                                 }
                                         }
                                     },
@@ -647,7 +661,7 @@ fun CamerasScreen(
                                     showPairDialog = false
                                     onUnauthorized()
                                 } else {
-                                    onMessage("Failed: ${err.message}")
+                                    onMessage(ApiErrors.describe(err, "Could not add the camera"))
                                 }
                             }
                         }
@@ -1076,7 +1090,7 @@ fun ShareScreen(
                                     onMessage(if (res.delivered) "Share invite emailed!" else "Invite link created!")
                                 }.onFailure { err ->
                                     if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                    else onMessage("Share failed: ${err.message}")
+                                    else onMessage(ApiErrors.describe(err, "Share failed"))
                                 }
                             }
                         },
@@ -1156,7 +1170,7 @@ fun ShareScreen(
                                         .onSuccess { onMessage("Share revoked"); reloadShares() }
                                         .onFailure { err ->
                                             if (err is ApiException && err.statusCode == 401) onUnauthorized()
-                                            else onMessage("Revoke failed: ${err.message}")
+                                            else onMessage(ApiErrors.describe(err, "Revoke failed"))
                                         }
                                 }
                             },
@@ -1174,11 +1188,28 @@ fun ShareScreen(
 fun AccountScreen(
     profile: UserProfile,
     store: SessionStore,
+    api: FussCamApi,
     onSignOut: () -> Unit,
+    onSignedOutEverywhere: (String) -> Unit,
+    onUnauthorized: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val p = LocalApplePalette.current
+    val scope = rememberCoroutineScope()
+    var devices by remember { mutableStateOf<List<SignedInDevice>>(emptyList()) }
+    var showSignOutAll by remember { mutableStateOf(false) }
+    var removePasskeys by remember { mutableStateOf(false) }
+    var signingOutAll by remember { mutableStateOf(false) }
+
+    fun loadDevices() {
+        scope.launch {
+            runCatching { api.listDevices() }
+                .onSuccess { devices = it }
+                .onFailure { err -> if (err is ApiException && err.statusCode == 401) onUnauthorized() }
+        }
+    }
+    LaunchedEffect(Unit) { loadDevices() }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1219,6 +1250,51 @@ fun AccountScreen(
                 PillBadge("Standard Direct P2P (STUN)", p.green)
             }
             Text("Server: ${store.serverUrl}", fontSize = 12.sp, color = p.secondaryLabel)
+            Text(
+                DeviceKeyProtocol.signedInCaption(store.deviceKeyExpiresAtMs, store.deviceKeyNote),
+                fontSize = 12.sp,
+                color = p.secondaryLabel,
+            )
+        }
+        AppleCard {
+            Text("Signed-in devices", fontWeight = FontWeight.SemiBold, color = p.label)
+            if (devices.isEmpty()) {
+                Text(
+                    "Devices that stay signed in for 30 days appear here.",
+                    fontSize = 13.sp,
+                    color = p.secondaryLabel,
+                )
+            }
+            for (device in devices) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        DeviceKeyProtocol.deviceLine(device),
+                        fontSize = 13.sp,
+                        color = p.label,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!device.current) {
+                        TextButton(onClick = {
+                            scope.launch {
+                                runCatching { api.signOutDevice(device.id) }
+                                    .onSuccess {
+                                        onMessage("Device signed out")
+                                        loadDevices()
+                                    }
+                                    .onFailure { err ->
+                                        if (err is ApiException && err.statusCode == 401) {
+                                            onUnauthorized()
+                                        } else {
+                                            onMessage(AuthProtocol.describe(err, "Could not sign that device out"))
+                                        }
+                                    }
+                            }
+                        }) {
+                            Text("Sign out", color = p.red)
+                        }
+                    }
+                }
+            }
         }
         Button(
             onClick = onSignOut,
@@ -1227,6 +1303,138 @@ fun AccountScreen(
             shape = RoundedCornerShape(50),
         ) {
             Text("Sign Out", fontWeight = FontWeight.SemiBold, color = Color.White)
+        }
+        OutlinedButton(
+            onClick = {
+                removePasskeys = false
+                showSignOutAll = true
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = RoundedCornerShape(50),
+        ) {
+            Text("Sign Out All Devices", fontWeight = FontWeight.SemiBold, color = p.red)
+        }
+    }
+
+    if (showSignOutAll) {
+        AlertDialog(
+            onDismissRequest = { if (!signingOutAll) showSignOutAll = false },
+            title = { Text("Sign out all devices?") },
+            text = {
+                Column {
+                    Text("Every phone, tablet and browser signed in to this account will have to sign in again.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = removePasskeys, onCheckedChange = { removePasskeys = it })
+                        Text("Also remove all passkeys")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !signingOutAll,
+                    onClick = {
+                        signingOutAll = true
+                        scope.launch {
+                            runCatching { api.signOutEverywhere(removePasskeys) }
+                                .onSuccess { result ->
+                                    showSignOutAll = false
+                                    onSignedOutEverywhere(
+                                        DeviceKeyProtocol.signedOutEverywhereMessage(result.passkeysLeft, result.passkeysRemoved)
+                                    )
+                                }
+                                .onFailure { err ->
+                                    // Nothing was signed out: say so, and leave this device as it is.
+                                    signingOutAll = false
+                                    showSignOutAll = false
+                                    if (err is ApiException && err.statusCode == 401) {
+                                        onUnauthorized()
+                                    } else {
+                                        onMessage(AuthProtocol.describe(err, "Could not sign out other devices"))
+                                    }
+                                }
+                        }
+                    },
+                ) {
+                    Text("Sign Out All", color = p.red)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !signingOutAll, onClick = { showSignOutAll = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+/**
+ * Shown when a session is saved but the profile has not loaded. The person is still signed in; the server
+ * has simply not answered yet. While that lasts the screen keeps trying, because a tablet on a wall has
+ * nobody to tap Retry.
+ */
+@Composable
+fun SessionRestoreScreen(
+    loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
+    onOpenOfflineLanWall: () -> Unit,
+    onSignOut: () -> Unit,
+) {
+    val p = LocalApplePalette.current
+    // This screen never just sits there. If nothing is being loaded when it appears, it starts the load itself:
+    // at app start, and whenever a session was saved without anybody loading the profile afterwards.
+    LaunchedEffect(Unit) {
+        if (!loading && error == null) onRetry()
+    }
+    LaunchedEffect(error != null) {
+        if (error != null) {
+            while (true) {
+                delay(15_000)
+                onRetry()
+            }
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (error == null) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(16.dp))
+            Text("Connecting to Fuss-Cam\u2026", color = p.secondaryLabel)
+        } else {
+            Text(
+                "Can't reach Fuss-Cam",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = p.label,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text("You're still signed in on this device.", color = p.label)
+            Spacer(Modifier.height(4.dp))
+            Text(error, fontSize = 13.sp, color = p.secondaryLabel)
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = onRetry,
+                enabled = !loading,
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(50),
+            ) {
+                Text(if (loading) "Trying\u2026" else "Retry", fontWeight = FontWeight.SemiBold, color = Color.White)
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = onOpenOfflineLanWall,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(50),
+            ) {
+                Text("Local LAN RTSP Wall", fontWeight = FontWeight.Medium)
+            }
+            TextButton(onClick = onSignOut) {
+                Text("Sign Out", color = p.red)
+            }
         }
     }
 }
