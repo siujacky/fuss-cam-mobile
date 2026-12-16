@@ -198,6 +198,12 @@ class ClipSoundFallback {
     }
 }
 
+/**
+ * How a recorded clip uses sound. A clip with sound takes the audio focus, so other apps pause or
+ * lower their sound and a phone call pauses the clip; a muted clip leaves other apps alone.
+ */
+data class ClipSoundSettings(val volume: Float, val takesAudioFocus: Boolean)
+
 data class RecTimelineUiState(
     val loadingDays: Boolean = false,
     val loadingTimeline: Boolean = false,
@@ -591,6 +597,9 @@ object RecProtocol {
             }
         }
     }
+
+    fun clipSoundSettings(muted: Boolean): ClipSoundSettings =
+        if (muted) ClipSoundSettings(volume = 0f, takesAudioFocus = false) else ClipSoundSettings(volume = 1f, takesAudioFocus = true)
 
     /** Shown over the player, in place of a black picture, when a fetched clip cannot be played. */
     fun clipFailedMessage(reason: String): String {

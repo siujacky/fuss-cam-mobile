@@ -1,13 +1,16 @@
 package us.fusscam.app
 
+import androidx.media3.common.Player
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.fusscam.app.data.ClipSoundFallback
+import us.fusscam.app.data.ClipSoundSettings
 import us.fusscam.app.data.RecProtocol
 import us.fusscam.app.data.RecordingSpan
+import us.fusscam.app.ui.clipPausedBySystem
 
 /**
  * How the app picks the moments it asks the NVR for when playing recordings.
@@ -122,6 +125,20 @@ class RecordingPlaybackTests {
         fallback.clipPlaying(hadSound = true)
         fallback.clipPlaying(hadSound = false)
         assertTrue(fallback.withSound)
+    }
+
+    @Test
+    fun aClipWithSoundTakesAudioFocusAndAMutedOneLeavesOtherAppsAlone() {
+        assertEquals(ClipSoundSettings(volume = 1f, takesAudioFocus = true), RecProtocol.clipSoundSettings(muted = false))
+        assertEquals(ClipSoundSettings(volume = 0f, takesAudioFocus = false), RecProtocol.clipSoundSettings(muted = true))
+    }
+
+    @Test
+    fun thePauseButtonFollowsAPauseByTheSystem() {
+        assertTrue(clipPausedBySystem(playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS))
+        assertTrue(clipPausedBySystem(playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY))
+        assertFalse(clipPausedBySystem(playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST))
+        assertFalse(clipPausedBySystem(playWhenReady = true, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS))
     }
 
     @Test

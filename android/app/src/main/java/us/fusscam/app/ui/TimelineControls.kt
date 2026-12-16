@@ -67,6 +67,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -128,6 +130,16 @@ fun shareExportedClipFile(context: Context, filePath: String): Boolean {
 }
 
 /**
+ * True when Android, not the user, paused the clip: another app took the audio focus for good,
+ * or headphones were unplugged. The pause button then has to show the clip as paused.
+ */
+internal fun clipPausedBySystem(playWhenReady: Boolean, reason: Int): Boolean =
+    !playWhenReady && (
+        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+        )
+
+/**
  * Native Media3 ExoPlayer surface for playing downloaded NVR MP4 recording segments.
  */
 @OptIn(UnstableApi::class)
@@ -143,6 +155,7 @@ fun RecordedClipPlayerView(
     onClipEnded: () -> Unit,
     onClipPlaying: () -> Unit,
     onClipFailed: (reason: String) -> Unit,
+    onPausedBySystem: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -150,9 +163,18 @@ fun RecordedClipPlayerView(
     val latestOnPosChanged by rememberUpdatedState(onPositionChangedMs)
     val latestOnClipPlaying by rememberUpdatedState(onClipPlaying)
     val latestOnClipFailed by rememberUpdatedState(onClipFailed)
+    val latestOnPausedBySystem by rememberUpdatedState(onPausedBySystem)
 
     val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context.applicationContext).build()
+        ExoPlayer.Builder(context.applicationContext)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+    }
+    val clipAudio = remember {
+        AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
     }
 
     DisposableEffect(exoPlayer) {
@@ -168,6 +190,10 @@ fun RecordedClipPlayerView(
             override fun onPlayerError(error: PlaybackException) {
                 latestOnClipFailed(error.errorCodeName)
             }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (clipPausedBySystem(playWhenReady, reason)) latestOnPausedBySystem()
+            }
         }
         exoPlayer.addListener(listener)
         onDispose {
@@ -182,7 +208,7 @@ fun RecordedClipPlayerView(
         if (file.exists() && file.length() > 0L) {
             exoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
-            exoPlayer.volume = if (muted) 0f else 1f
+            exoPlayer.volume = RecProtocol.clipSoundSettings(muted).volume
             exoPlayer.prepare()
             exoPlayer.playWhenReady = !isPaused
         }
@@ -193,7 +219,9 @@ fun RecordedClipPlayerView(
     }
 
     LaunchedEffect(muted) {
-        exoPlayer.volume = if (muted) 0f else 1f
+        val sound = RecProtocol.clipSoundSettings(muted)
+        exoPlayer.volume = sound.volume
+        exoPlayer.setAudioAttributes(clipAudio, /* handleAudioFocus = */ sound.takesAudioFocus)
     }
 
     LaunchedEffect(isPaused) {

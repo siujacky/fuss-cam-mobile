@@ -767,6 +767,7 @@ private fun CloudWebRtcTile(
                         onClipEnded = { onPieceEnded() },
                         onClipPlaying = { onPiecePlaying() },
                         onClipFailed = { reason -> onPieceFailed(reason) },
+                        onPausedBySystem = { clipPaused = true },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
