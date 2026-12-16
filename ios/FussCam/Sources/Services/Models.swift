@@ -236,16 +236,33 @@ struct FrpbFrame: Equatable {
     let payload: Data
 }
 
+/// Whether recorded clips are fetched with sound after one would not play on this phone.
+///
+/// A clip with sound that fails is fetched once more without sound, since the phone may not play
+/// the camera's sound format. If that copy plays, sound was the cause, and later pieces skip sound
+/// so that each one does not fail first. A clip without sound that fails is final.
 struct ClipSoundFallback {
     private(set) var withSound = true
+    private var retryingWithoutSound = false
 
+    /// True when the clip that failed should be fetched again, without sound.
     mutating func shouldRetryWithoutSound(failedClipHadSound: Bool) -> Bool {
-        false
+        retryingWithoutSound = failedClipHadSound
+        return failedClipHadSound
     }
 
-    mutating func clipPlaying(hadSound: Bool) {}
+    mutating func clipPlaying(hadSound: Bool) {
+        if retryingWithoutSound && !hadSound {
+            withSound = false
+        }
+        retryingWithoutSound = false
+    }
 
-    mutating func reset() {}
+    /// Back to sound, e.g. after going live or switching channel.
+    mutating func reset() {
+        withSound = true
+        retryingWithoutSound = false
+    }
 }
 
 struct RecTimelineUIState: Equatable {
@@ -262,6 +279,7 @@ struct RecTimelineUIState: Equatable {
     var activeClipStartIso: String? = nil
     var activeClipStartEpochMs: Int64? = nil
     var activeClipDurationSec: Double = 0.0
+    var activeClipHasAudio: Bool = false
     var activeClipSeq: UInt64 = 0
     var downloadProgressBytes: Int64 = 0
     var exportedClipURL: URL? = nil
@@ -276,9 +294,13 @@ struct RecTimelineUIState: Equatable {
 enum RecProtocol {
     static let dataChannelLabel = "fuss-rec"
     static let maxClipBytes: Int64 = 32 * 1024 * 1024
+    // The link program on the NVR reads a whole clip under one 25 s limit, so playback pieces stay
+    // at 20 s or less until every NVR runs the updated one.
     static let defaultPlayDurationSec: Double = 20.0
-    static let autoAdvanceDurationSec: Double = 30.0
+    static let autoAdvanceDurationSec: Double = 20.0
     static let exportClipDurationSec: Double = 30.0
+    /// Footage can begin up to this long after a span's listed start (see `safeStartMs`).
+    static let safeStartMarginMs: Int64 = 1_000
 
     private static let fmtLock = NSLock()
 
@@ -497,21 +519,41 @@ enum RecProtocol {
         return max(epochMs, earliest)
     }
 
+    /// The moment to ask the NVR for when playback should begin at `requestedMs`.
+    ///
+    /// The NVR lists span starts cut down to whole seconds, so footage listed at 10:00:00 may only
+    /// begin at 10:00:00.27, and asking for an earlier moment gets "no footage". So this is the
+    /// later of the requested second and one second after the start of the span that holds it; a
+    /// moment in a gap moves to one second into the next span. Spans too short for that are skipped.
+    /// Returns nil when nothing is recorded at or after `requestedMs`.
     static func safeStartMs(requestedMs: Int64, spans: [RecordingSpan]) -> Int64? {
-        let sorted = spans.sorted { $0.startEpochMs < $1.startEpochMs }
-        if sorted.contains(where: { requestedMs >= $0.startEpochMs && requestedMs < $0.endEpochMs }) {
-            return requestedMs
+        let wholeSeconds = requestedMs >= 0 ? requestedMs / 1000 : (requestedMs - 999) / 1000
+        let requestedSecondMs = wholeSeconds * 1000
+        for span in spans.sorted(by: { $0.startEpochMs < $1.startEpochMs }) {
+            let earliestSafeMs = span.startEpochMs + safeStartMarginMs
+            if earliestSafeMs >= span.endEpochMs || requestedMs >= span.endEpochMs { continue }
+            return max(requestedSecondMs, earliestSafeMs)
         }
-        return sorted.first(where: { $0.startEpochMs >= requestedMs })?.startEpochMs
+        return nil
     }
 
+    /// Where the piece after one that started at `pieceStartMs` and lasted `pieceDurationSec` should
+    /// start: straight after it while the recording goes on, else one second into the next span.
+    /// Always at least a second later than `pieceStartMs`, so playback never asks for the same piece
+    /// again. Returns nil when nothing is recorded after it.
     static func nextPieceStartMs(pieceStartMs: Int64, pieceDurationSec: Double, spans: [RecordingSpan]) -> Int64? {
-        let stepMs = pieceDurationSec.isFinite ? Int64(pieceDurationSec * 1000.0) : 0
+        let durationMs = pieceDurationSec.isFinite ? pieceDurationSec * 1000.0 : 0.0
+        let stepMs = Int64(min(max(durationMs, 1000.0), 86_400_000.0))
         return safeStartMs(requestedMs: pieceStartMs + stepMs, spans: spans)
     }
 
+    /// Shown over the player, in place of a black picture, when a fetched clip cannot be played.
     static func clipFailedMessage(_ reason: String) -> String {
-        ""
+        let detail = String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        let what = detail.isEmpty
+            ? "This recording could not be played"
+            : "This recording could not be played (\(detail))"
+        return "\(what). Pick another moment, or go live."
     }
 
     static func buildRecDaysPayload(

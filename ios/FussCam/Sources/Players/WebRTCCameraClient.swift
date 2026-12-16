@@ -55,6 +55,8 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
         var bytesWritten: Int64 = 0
         var lastReportedBytes: Int64 = 0
         var viaRelay: Bool = false
+        // Whether the clip carries sound: what was asked for, until rec_meta says.
+        var hasAudio: Bool
 
         init(
             reqId: String,
@@ -65,7 +67,8 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
             isDownload: Bool,
             fileURL: URL,
             fileHandle: FileHandle?,
-            viaRelay: Bool = false
+            viaRelay: Bool = false,
+            hasAudio: Bool = false
         ) {
             self.reqId = reqId
             self.channel = channel
@@ -76,6 +79,7 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
             self.fileURL = fileURL
             self.fileHandle = fileHandle
             self.viaRelay = viaRelay
+            self.hasAudio = hasAudio
         }
     }
 
@@ -681,6 +685,13 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
         }
     }
 
+    /// Shows `message` in the recording timeline, after any reset a request just made.
+    func postRecordingNotice(_ message: String, isError: Bool) {
+        stateQueue.async { [weak self] in
+            self?.postRecNoticeLocked(message, isError: isError)
+        }
+    }
+
     private func sendTextOverDataChannelLocked(_ dc: RTCDataChannel, text: String) -> Bool {
         guard dc.readyState == .open else { return false }
         let buf = RTCDataBuffer(data: Data(text.utf8), isBinary: false)
@@ -845,7 +856,8 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
                 isDownload: download,
                 fileURL: fileURL,
                 fileHandle: handle,
-                viaRelay: false
+                viaRelay: false,
+                hasAudio: withAudio
             )
 
             self.abortActiveTransferLocked(sendWireAbort: true)
@@ -1028,6 +1040,7 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
                 self.recState.activeClipStartIso = nil
                 self.recState.activeClipStartEpochMs = nil
                 self.recState.activeClipDurationSec = 0.0
+                self.recState.activeClipHasAudio = false
                 self.recState.downloadProgressBytes = 0
                 self.recState.transportMode = dcOpen ? .p2pDc : .connecting
             }
@@ -1121,6 +1134,7 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
             if meta.durationSec > 0.0 {
                 active.durationSec = meta.durationSec
             }
+            active.hasAudio = meta.hasAudio
         case "rec_end":
             let reqId = ((msg["req_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let aborted = (msg["aborted"] as? Bool) ?? false
@@ -1173,6 +1187,7 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
                 let startIso = active.startIso
                 let startMs = active.startEpochMs
                 let dur = active.durationSec
+                let hasAudio = active.hasAudio
                 let totalBytes = active.bytesWritten
                 DispatchQueue.main.async {
                     self.recState.loadingClip = false
@@ -1181,6 +1196,7 @@ final class WebRTCCameraClient: NSObject, ObservableObject {
                     self.recState.activeClipStartIso = startIso
                     self.recState.activeClipStartEpochMs = startMs
                     self.recState.activeClipDurationSec = dur
+                    self.recState.activeClipHasAudio = hasAudio
                     self.recState.activeClipSeq = seq
                     self.recState.downloadProgressBytes = totalBytes
                 }

@@ -21,12 +21,17 @@ final class RecordedClipPlayerController: ObservableObject {
 
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
+    private var failureReported = false
     private var currentLoadedSeq: UInt64 = 0
     private var currentSpeed: Float = 1.0
     private var currentPaused: Bool = false
 
     var onPositionChangedMs: ((Int64) -> Void)?
     var onClipEnded: (() -> Void)?
+    var onClipPlaying: (() -> Void)?
+    var onClipFailed: ((String) -> Void)?
 
     init() {
         player.actionAtItemEnd = .pause
@@ -51,7 +56,8 @@ final class RecordedClipPlayerController: ObservableObject {
 
         if currentLoadedSeq != seq {
             currentLoadedSeq = seq
-            removeEndObserver()
+            removeItemObservers()
+            failureReported = false
 
             let item = AVPlayerItem(url: url)
             endObserver = NotificationCenter.default.addObserver(
@@ -60,6 +66,30 @@ final class RecordedClipPlayerController: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 self?.onClipEnded?()
+            }
+            // Without these two a clip the phone cannot play just stays black.
+            failObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] note in
+                let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                self?.reportFailure(error)
+            }
+            statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+                let status = observed.status
+                let error = observed.error
+                DispatchQueue.main.async {
+                    guard let self = self, self.player.currentItem === observed else { return }
+                    switch status {
+                    case .readyToPlay:
+                        self.onClipPlaying?()
+                    case .failed:
+                        self.reportFailure(error)
+                    default:
+                        break
+                    }
+                }
             }
 
             player.replaceCurrentItem(with: item)
@@ -87,7 +117,7 @@ final class RecordedClipPlayerController: ObservableObject {
     }
 
     func cleanup() {
-        removeEndObserver()
+        removeItemObservers()
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
             timeObserverToken = nil
@@ -96,11 +126,25 @@ final class RecordedClipPlayerController: ObservableObject {
         player.replaceCurrentItem(with: nil)
     }
 
-    private func removeEndObserver() {
+    /// Reports a clip that cannot be played, once per clip.
+    private func reportFailure(_ error: Error?) {
+        guard !failureReported else { return }
+        failureReported = true
+        let reason = (error as NSError?).map { "\($0.localizedDescription), error \($0.code)" } ?? ""
+        onClipFailed?(reason)
+    }
+
+    private func removeItemObservers() {
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
         }
+        if let obs = failObserver {
+            NotificationCenter.default.removeObserver(obs)
+            failObserver = nil
+        }
+        statusObservation?.invalidate()
+        statusObservation = nil
     }
 }
 
@@ -136,22 +180,29 @@ struct RecordedClipPlayerView: View {
     let isPaused: Bool
     let onPositionChangedMs: (Int64) -> Void
     let onClipEnded: () -> Void
+    let onClipPlaying: () -> Void
+    let onClipFailed: (String) -> Void
 
     @StateObject private var controller = RecordedClipPlayerController()
+
+    private func passCallbacks() {
+        controller.onPositionChangedMs = onPositionChangedMs
+        controller.onClipEnded = onClipEnded
+        controller.onClipPlaying = onClipPlaying
+        controller.onClipFailed = onClipFailed
+    }
 
     var body: some View {
         AVPlayerContainerRepresentable(player: controller.player, aspectMode: aspectMode)
             .onAppear {
-                controller.onPositionChangedMs = onPositionChangedMs
-                controller.onClipEnded = onClipEnded
+                passCallbacks()
                 controller.load(url: clipURL, seq: clipSeq, muted: muted, speed: playbackSpeed, isPaused: isPaused)
             }
             .onDisappear {
                 controller.cleanup()
             }
             .onChange(of: clipSeq) { newSeq in
-                controller.onPositionChangedMs = onPositionChangedMs
-                controller.onClipEnded = onClipEnded
+                passCallbacks()
                 controller.load(url: clipURL, seq: newSeq, muted: muted, speed: playbackSpeed, isPaused: isPaused)
             }
             .onChange(of: muted) { newMuted in

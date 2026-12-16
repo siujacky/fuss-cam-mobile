@@ -441,8 +441,11 @@ private struct CloudWebRTCTileView: View {
     @State private var clipPaused: Bool = false
     @State private var clipPlayOffsetMs: Int64 = 0
     @State private var lastRequestedEpochMs: Int64? = nil
+    @State private var lastPlayDurationSec: Double = RecProtocol.defaultPlayDurationSec
     @State private var lastSharedExportSeq: UInt64 = 0
     @State private var exportShareURL: URL? = nil
+    @State private var clipFailure: String? = nil
+    @State private var soundFallback = ClipSoundFallback()
 
     init(
         api: FussCamAPI,
@@ -506,16 +509,32 @@ private struct CloudWebRTCTileView: View {
         return base + clipPlayOffsetMs
     }
 
-    private func startRecording(at targetEpochMs: Int64, durationSec: Double = RecProtocol.defaultPlayDurationSec) {
-        lastRequestedEpochMs = targetEpochMs
+    private var allowedSpans: [RecordingSpan] {
+        RecProtocol.filterSpans(client.recState.spans, window: camera.recWindow)
+    }
+
+    /// Never asks the NVR for a moment before a recording really starts; it answers "no footage".
+    /// When the spans don't cover the moment, it is asked for as it is and the NVR says.
+    private func safeStart(for targetEpochMs: Int64) -> Int64 {
+        RecProtocol.safeStartMs(requestedMs: targetEpochMs, spans: allowedSpans) ?? targetEpochMs
+    }
+
+    private func requestPiece(startMs: Int64, durationSec: Double, withSound: Bool) {
+        lastRequestedEpochMs = startMs
+        lastPlayDurationSec = durationSec
         clipPlayOffsetMs = 0
         clipPaused = false
+        clipFailure = nil
         client.playRecording(
-            startIso: RecProtocol.formatIso8601Utc(targetEpochMs),
+            startIso: RecProtocol.formatIso8601Utc(startMs),
             durationSec: durationSec,
-            withAudio: true,
+            withAudio: withSound,
             download: false
         )
+    }
+
+    private func startRecording(at targetEpochMs: Int64, durationSec: Double = RecProtocol.defaultPlayDurationSec) {
+        requestPiece(startMs: safeStart(for: targetEpochMs), durationSec: durationSec, withSound: soundFallback.withSound)
     }
 
     private func advanceToNextSegment() {
@@ -523,15 +542,45 @@ private struct CloudWebRTCTileView: View {
         let durSec = client.recState.activeClipDurationSec > 0.0
             ? client.recState.activeClipDurationSec
             : RecProtocol.defaultPlayDurationSec
-        let nextStartMs = currentStart + Int64(durSec * 1000.0)
-        let allowedSpans = RecProtocol.filterSpans(client.recState.spans, window: camera.recWindow)
-        if allowedSpans.contains(where: { nextStartMs >= $0.startEpochMs && nextStartMs < $0.endEpochMs }) {
-            startRecording(at: nextStartMs, durationSec: RecProtocol.autoAdvanceDurationSec)
-        } else if let upcoming = allowedSpans.first(where: { $0.startEpochMs >= nextStartMs }) {
-            startRecording(at: upcoming.startEpochMs, durationSec: RecProtocol.autoAdvanceDurationSec)
+        if let nextStartMs = RecProtocol.nextPieceStartMs(pieceStartMs: currentStart, pieceDurationSec: durSec, spans: allowedSpans) {
+            requestPiece(startMs: nextStartMs, durationSec: RecProtocol.autoAdvanceDurationSec, withSound: soundFallback.withSound)
         } else {
             clipPaused = true
         }
+    }
+
+    private func handleClipFailed(_ reason: String) {
+        let rec = client.recState
+        if rec.loadingClip { return } // a newer piece is on its way and replaces this one
+        guard let startMs = lastRequestedEpochMs ?? rec.activeClipStartEpochMs else { return }
+        if soundFallback.shouldRetryWithoutSound(failedClipHadSound: rec.activeClipHasAudio) {
+            requestPiece(startMs: startMs, durationSec: lastPlayDurationSec, withSound: false)
+            client.postRecordingNotice("This clip would not play with sound, so it is loading again without sound.", isError: false)
+        } else {
+            clipFailure = RecProtocol.clipFailedMessage(reason)
+        }
+    }
+
+    private func handleClipPlaying() {
+        soundFallback.clipPlaying(hadSound: client.recState.activeClipHasAudio)
+    }
+
+    private func leaveRecordings() {
+        clipPaused = false
+        clipPlayOffsetMs = 0
+        clipFailure = nil
+        soundFallback.reset()
+        client.stopRecordingPlayback()
+    }
+
+    /// A recording on screen gets the audio session as `.playback` while its clip plays with sound.
+    private func updateRecordingAudio(muted isMuted: Bool) {
+        let rec = client.recState
+        RecordingAudioSession.shared.update(
+            owner: ObjectIdentifier(client),
+            recordingOnScreen: rec.isPlayingRecording,
+            clipAudible: rec.isPlayingRecording && rec.activeClipURL != nil && !isMuted
+        )
     }
 
     private var videoSurface: some View {
@@ -555,10 +604,26 @@ private struct CloudWebRTCTileView: View {
                     playbackSpeed: playbackSpeed,
                     isPaused: clipPaused,
                     onPositionChangedMs: { posMs in clipPlayOffsetMs = posMs },
-                    onClipEnded: { advanceToNextSegment() }
+                    onClipEnded: { advanceToNextSegment() },
+                    onClipPlaying: { handleClipPlaying() },
+                    onClipFailed: { reason in handleClipFailed(reason) }
                 )
                 .contentShape(Rectangle())
                 .onTapGesture(perform: onVideoTap)
+            }
+
+            // A clip the phone could not play: say so instead of leaving the picture black.
+            if showingRecordedClip, let failure = clipFailure {
+                Text(failure)
+                    .font(.caption)
+                    .foregroundColor(Color(red: 1.0, green: 0.41, blue: 0.38))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.82))
+                    .cornerRadius(10)
+                    .padding(.horizontal, 24)
+                    .frame(maxHeight: .infinity)
             }
 
             if recState.isPlayingRecording {
@@ -712,25 +777,19 @@ private struct CloudWebRTCTileView: View {
             onSelectDate: { dateStr in client.requestRecTimeline(date: dateStr) },
             onRefreshDays: { client.requestRecDays() },
             onSeekAndPlay: { targetMs in startRecording(at: targetMs) },
-            onGoLive: {
-                clipPaused = false
-                clipPlayOffsetMs = 0
-                client.stopRecordingPlayback()
-            },
+            onGoLive: { leaveRecordings() },
             onTogglePause: { clipPaused.toggle() },
             onSpeedChange: { playbackSpeed = $0 },
             onExportClip: { startMs in
                 client.playRecording(
-                    startIso: RecProtocol.formatIso8601Utc(startMs),
+                    startIso: RecProtocol.formatIso8601Utc(safeStart(for: startMs)),
                     durationSec: RecProtocol.exportClipDurationSec,
                     withAudio: true,
                     download: true
                 )
             },
             onClose: {
-                clipPaused = false
-                clipPlayOffsetMs = 0
-                client.stopRecordingPlayback()
+                leaveRecordings()
                 onTimelineOpenChange(false)
             }
         )
@@ -778,6 +837,7 @@ private struct CloudWebRTCTileView: View {
         .onDisappear {
             onPtzAvailabilityChanged(false)
             onRecAvailabilityChanged(false)
+            RecordingAudioSession.shared.release(owner: ObjectIdentifier(client))
             client.close()
         }
         .onChange(of: isActive) { active in
@@ -792,9 +852,14 @@ private struct CloudWebRTCTileView: View {
         }
         .onChange(of: muted) { newMuted in
             client.setMuted(newMuted || client.recState.isPlayingRecording)
+            updateRecordingAudio(muted: newMuted)
         }
         .onChange(of: client.recState.isPlayingRecording) { playingRec in
             client.setMuted(muted || playingRec)
+            updateRecordingAudio(muted: muted)
+        }
+        .onChange(of: client.recState.activeClipURL) { _ in
+            updateRecordingAudio(muted: muted)
         }
         .onChange(of: reconnectNonce) { _ in
             if isActive { client.start() }
@@ -811,7 +876,7 @@ private struct CloudWebRTCTileView: View {
             if isSingleView {
                 onRecAvailabilityChanged(available)
                 if !available && timelineOpen {
-                    client.stopRecordingPlayback()
+                    leaveRecordings()
                     onTimelineOpenChange(false)
                 }
             }
@@ -827,12 +892,12 @@ private struct CloudWebRTCTileView: View {
             if open && recAvailable && isActive {
                 client.requestRecDays()
             } else if !open && client.recState.isPlayingRecording {
-                clipPaused = false
-                clipPlayOffsetMs = 0
-                client.stopRecordingPlayback()
+                leaveRecordings()
             }
         }
         .onChange(of: client.activeChannel) { _ in
+            // Another channel may carry another sound format, so give sound another chance there.
+            soundFallback.reset()
             if ptzOpen && ptzAvailable && isActive {
                 client.requestPtzStatus()
             }
@@ -852,6 +917,7 @@ private struct CloudWebRTCTileView: View {
             if seq > 0 {
                 clipPlayOffsetMs = 0
                 clipPaused = false
+                clipFailure = nil
             }
         }
         .onChange(of: client.recState.exportSeq) { seq in
