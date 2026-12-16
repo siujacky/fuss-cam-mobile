@@ -236,6 +236,18 @@ struct FrpbFrame: Equatable {
     let payload: Data
 }
 
+struct ClipSoundFallback {
+    private(set) var withSound = true
+
+    mutating func shouldRetryWithoutSound(failedClipHadSound: Bool) -> Bool {
+        false
+    }
+
+    mutating func clipPlaying(hadSound: Bool) {}
+
+    mutating func reset() {}
+}
+
 struct RecTimelineUIState: Equatable {
     var loadingDays: Bool = false
     var loadingTimeline: Bool = false
@@ -483,6 +495,23 @@ enum RecProtocol {
             return epochMs
         }
         return max(epochMs, earliest)
+    }
+
+    static func safeStartMs(requestedMs: Int64, spans: [RecordingSpan]) -> Int64? {
+        let sorted = spans.sorted { $0.startEpochMs < $1.startEpochMs }
+        if sorted.contains(where: { requestedMs >= $0.startEpochMs && requestedMs < $0.endEpochMs }) {
+            return requestedMs
+        }
+        return sorted.first(where: { $0.startEpochMs >= requestedMs })?.startEpochMs
+    }
+
+    static func nextPieceStartMs(pieceStartMs: Int64, pieceDurationSec: Double, spans: [RecordingSpan]) -> Int64? {
+        let stepMs = pieceDurationSec.isFinite ? Int64(pieceDurationSec * 1000.0) : 0
+        return safeStartMs(requestedMs: pieceStartMs + stepMs, spans: spans)
+    }
+
+    static func clipFailedMessage(_ reason: String) -> String {
+        ""
     }
 
     static func buildRecDaysPayload(
