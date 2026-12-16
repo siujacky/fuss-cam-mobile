@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -140,11 +141,15 @@ fun RecordedClipPlayerView(
     isPaused: Boolean,
     onPositionChangedMs: (Long) -> Unit,
     onClipEnded: () -> Unit,
+    onClipPlaying: () -> Unit,
+    onClipFailed: (reason: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val latestOnClipEnded by rememberUpdatedState(onClipEnded)
     val latestOnPosChanged by rememberUpdatedState(onPositionChangedMs)
+    val latestOnClipPlaying by rememberUpdatedState(onClipPlaying)
+    val latestOnClipFailed by rememberUpdatedState(onClipFailed)
 
     val exoPlayer = remember(context) {
         ExoPlayer.Builder(context.applicationContext).build()
@@ -153,9 +158,15 @@ fun RecordedClipPlayerView(
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) {
-                    latestOnClipEnded()
+                when (playbackState) {
+                    Player.STATE_READY -> latestOnClipPlaying()
+                    Player.STATE_ENDED -> latestOnClipEnded()
                 }
+            }
+
+            // Without this a clip the phone cannot play just stays black.
+            override fun onPlayerError(error: PlaybackException) {
+                latestOnClipFailed(error.errorCodeName)
             }
         }
         exoPlayer.addListener(listener)

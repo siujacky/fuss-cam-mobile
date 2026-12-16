@@ -1,8 +1,11 @@
 package us.fusscam.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import us.fusscam.app.data.ClipSoundFallback
 import us.fusscam.app.data.RecProtocol
 import us.fusscam.app.data.RecordingSpan
 
@@ -90,5 +93,46 @@ class RecordingPlaybackTests {
         val start = ms("2026-12-15T10:00:01Z")
         assertEquals(ms("2026-12-15T10:00:02Z"), RecProtocol.nextPieceStartMs(start, 0.4, listOf(morning)))
         assertEquals(ms("2026-12-15T10:00:02Z"), RecProtocol.nextPieceStartMs(start, Double.NaN, listOf(morning)))
+    }
+
+    @Test
+    fun aClipWithSoundThatWillNotPlayIsFetchedOnceMoreWithoutSound() {
+        val fallback = ClipSoundFallback()
+        assertTrue(fallback.withSound)
+        assertTrue(fallback.shouldRetryWithoutSound(failedClipHadSound = true))
+        // The clip without sound fails too: that is final, and sound was not the cause.
+        assertFalse(fallback.shouldRetryWithoutSound(failedClipHadSound = false))
+        assertTrue(fallback.withSound)
+    }
+
+    @Test
+    fun laterPiecesSkipSoundOnceAClipPlayedOnlyWithoutIt() {
+        val fallback = ClipSoundFallback()
+        assertTrue(fallback.shouldRetryWithoutSound(failedClipHadSound = true))
+        fallback.clipPlaying(hadSound = false)
+        assertFalse(fallback.withSound)
+        assertFalse(fallback.shouldRetryWithoutSound(failedClipHadSound = false))
+        fallback.reset()
+        assertTrue(fallback.withSound)
+    }
+
+    @Test
+    fun soundStaysOnWhenNoClipWithSoundHasFailed() {
+        val fallback = ClipSoundFallback()
+        fallback.clipPlaying(hadSound = true)
+        fallback.clipPlaying(hadSound = false)
+        assertTrue(fallback.withSound)
+    }
+
+    @Test
+    fun aFailedClipSaysSoInsteadOfLeavingABlackScreen() {
+        assertEquals(
+            "This recording could not be played (ERROR_CODE_DECODING_FAILED). Pick another moment, or go live.",
+            RecProtocol.clipFailedMessage("ERROR_CODE_DECODING_FAILED"),
+        )
+        assertEquals(
+            "This recording could not be played. Pick another moment, or go live.",
+            RecProtocol.clipFailedMessage("  "),
+        )
     }
 }

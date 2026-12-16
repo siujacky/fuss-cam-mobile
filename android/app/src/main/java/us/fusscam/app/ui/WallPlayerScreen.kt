@@ -53,11 +53,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,6 +81,7 @@ import androidx.media3.ui.PlayerView
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import us.fusscam.app.data.AspectMode
+import us.fusscam.app.data.ClipSoundFallback
 import us.fusscam.app.data.FussCamApi
 import us.fusscam.app.data.RecProtocol
 import us.fusscam.app.data.RecordingSpan
@@ -511,6 +514,7 @@ private data class VideoPaneRenderArgs(
     val playbackSpeed: Float,
     val clipPaused: Boolean,
     val playheadEpochMs: Long?,
+    val clipFailure: String?,
 )
 
 @Composable
@@ -553,7 +557,10 @@ private fun CloudWebRtcTile(
     var clipPaused by remember(source.id) { mutableStateOf(false) }
     var clipPlayOffsetMs by remember(source.id) { mutableLongStateOf(0L) }
     var lastRequestedEpochMs by remember(source.id) { mutableStateOf<Long?>(null) }
+    var lastPlayDurationSec by remember(source.id) { mutableDoubleStateOf(RecProtocol.DEFAULT_PLAY_DURATION_SEC) }
     var lastSharedExportSeq by remember(source.id) { mutableLongStateOf(0L) }
+    var clipFailure by remember(source.id) { mutableStateOf<String?>(null) }
+    val soundFallback = remember(source.id) { ClipSoundFallback() }
 
     val recState = tileState.recState
     val playheadEpochMs = remember(recState.activeClipStartEpochMs, clipPlayOffsetMs, lastRequestedEpochMs) {
@@ -567,14 +574,16 @@ private fun CloudWebRtcTile(
     // When the spans don't cover the moment, ask for it as it is and let the NVR say.
     fun safeStartFor(targetEpochMs: Long): Long = RecProtocol.safeStartMs(targetEpochMs, allowedSpans()) ?: targetEpochMs
 
-    fun requestPiece(startMs: Long, durationSec: Double) {
+    fun requestPiece(startMs: Long, durationSec: Double, withSound: Boolean = soundFallback.withSound) {
         lastRequestedEpochMs = startMs
+        lastPlayDurationSec = durationSec
         clipPlayOffsetMs = 0L
         clipPaused = false
+        clipFailure = null
         client.playRecording(
             startIso = RecProtocol.formatIso8601Utc(startMs),
             durationSec = durationSec,
-            withAudio = true,
+            withAudio = withSound,
             download = false,
         )
     }
@@ -592,6 +601,31 @@ private fun CloudWebRtcTile(
         } else {
             clipPaused = true
         }
+    }
+
+    // The player reports on the clip on screen, so these read the client's current state.
+    fun onRecordedClipFailed(reason: String) {
+        val rec = client.state.value.recState
+        if (rec.loadingClip) return // a newer piece is on its way and replaces this one
+        val startMs = lastRequestedEpochMs ?: rec.activeClipStartEpochMs ?: return
+        if (soundFallback.shouldRetryWithoutSound(failedClipHadSound = rec.activeClipHasAudio)) {
+            requestPiece(startMs, lastPlayDurationSec, withSound = false)
+            client.postRecordingNotice("This clip would not play with sound, so it is loading again without sound.", isError = false)
+        } else {
+            clipFailure = RecProtocol.clipFailedMessage(reason)
+        }
+    }
+
+    fun onRecordedClipPlaying() {
+        soundFallback.clipPlaying(hadSound = client.state.value.recState.activeClipHasAudio)
+    }
+
+    fun leaveRecordings() {
+        clipPaused = false
+        clipPlayOffsetMs = 0L
+        clipFailure = null
+        soundFallback.reset()
+        client.stopRecordingPlayback()
     }
 
     DisposableEffect(client) {
@@ -630,7 +664,7 @@ private fun CloudWebRtcTile(
         if (isSingleView) {
             onRecAvailabilityChanged(recAvailable)
             if (!recAvailable && timelineOpen) {
-                client.stopRecordingPlayback()
+                leaveRecordings()
                 onTimelineOpenChange(false)
             }
         }
@@ -646,10 +680,12 @@ private fun CloudWebRtcTile(
         if (timelineOpen && recAvailable && active) {
             client.requestRecDays()
         } else if (!timelineOpen && recState.isPlayingRecording) {
-            client.stopRecordingPlayback()
-            clipPaused = false
-            clipPlayOffsetMs = 0L
+            leaveRecordings()
         }
+    }
+    // Another channel may carry another sound format, so give sound another chance there.
+    LaunchedEffect(tileState.activeChannel) {
+        soundFallback.reset()
     }
     LaunchedEffect(tileState.connected) {
         if (tileState.connected && timelineOpen && recAvailable && active && recState.availableDates.isEmpty()) {
@@ -660,6 +696,7 @@ private fun CloudWebRtcTile(
         if (recState.activeClipSeq > 0L) {
             clipPlayOffsetMs = 0L
             clipPaused = false
+            clipFailure = null
         }
     }
     LaunchedEffect(recState.exportSeq, recState.exportedClipPath) {
@@ -669,6 +706,12 @@ private fun CloudWebRtcTile(
             shareExportedClipFile(context, path)
         }
     }
+
+    // The video pane is remembered once, so its player callbacks go through State to reach the
+    // functions of the latest composition, which see the current spans and clip.
+    val onPieceEnded by rememberUpdatedState<() -> Unit>({ advanceToNextSegment() })
+    val onPiecePlaying by rememberUpdatedState<() -> Unit>({ onRecordedClipPlaying() })
+    val onPieceFailed by rememberUpdatedState<(String) -> Unit>({ reason -> onRecordedClipFailed(reason) })
 
     val videoPane = remember(client) {
         movableContentOf { args: VideoPaneRenderArgs ->
@@ -721,9 +764,26 @@ private fun CloudWebRtcTile(
                         playbackSpeed = args.playbackSpeed,
                         isPaused = args.clipPaused,
                         onPositionChangedMs = { posMs -> clipPlayOffsetMs = posMs },
-                        onClipEnded = { advanceToNextSegment() },
+                        onClipEnded = { onPieceEnded() },
+                        onClipPlaying = { onPiecePlaying() },
+                        onClipFailed = { reason -> onPieceFailed(reason) },
                         modifier = Modifier.fillMaxSize(),
                     )
+                }
+
+                // A clip the phone could not play: say so instead of leaving the picture black.
+                val failure = args.clipFailure
+                if (showingRecordedClip && failure != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 24.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xCC1C1C1E))
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Text(failure, color = Color(0xFFFF6961), fontSize = 13.sp)
+                    }
                 }
 
                 // Recording Playback Status Pill (top-left over video stage)
@@ -871,6 +931,7 @@ private fun CloudWebRtcTile(
         playbackSpeed = playbackSpeed,
         clipPaused = clipPaused,
         playheadEpochMs = playheadEpochMs,
+        clipFailure = clipFailure,
     )
 
     // One definition for both layouts below, so the bar cannot be left out of either of them.
@@ -939,11 +1000,7 @@ private fun CloudWebRtcTile(
                         onSelectDate = { dateStr -> client.requestRecTimeline(dateStr) },
                         onRefreshDays = { client.requestRecDays() },
                         onSeekAndPlay = { targetMs -> startRecordingAt(targetMs) },
-                        onGoLive = {
-                            clipPaused = false
-                            clipPlayOffsetMs = 0L
-                            client.stopRecordingPlayback()
-                        },
+                        onGoLive = { leaveRecordings() },
                         onTogglePause = { clipPaused = !clipPaused },
                         onSpeedChange = { playbackSpeed = it },
                         onExportClip = { startMs ->
@@ -955,9 +1012,7 @@ private fun CloudWebRtcTile(
                             )
                         },
                         onClose = {
-                            clipPaused = false
-                            clipPlayOffsetMs = 0L
-                            client.stopRecordingPlayback()
+                            leaveRecordings()
                             onTimelineOpenChange(false)
                         },
                         modifier = Modifier.clickable(

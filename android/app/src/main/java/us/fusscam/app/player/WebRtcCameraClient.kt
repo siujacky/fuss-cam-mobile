@@ -165,6 +165,8 @@ class WebRtcCameraClient(
         var bytesWritten: Long = 0L,
         var lastReportedBytes: Long = 0L,
         var viaRelay: Boolean = false,
+        // Whether the clip carries sound: what was asked for, until rec_meta says.
+        var hasAudio: Boolean = false,
     )
 
     private val recReqCounter = AtomicLong(0L)
@@ -630,6 +632,11 @@ class WebRtcCameraClient(
         }
     }
 
+    /** Shows [message] in the recording timeline, as the client's own notices are. */
+    fun postRecordingNotice(message: String, isError: Boolean) {
+        postRecNotice(message, isError)
+    }
+
     private fun pruneStaleClipFiles() {
         runCatching {
             val cutoff = System.currentTimeMillis() - 3_600_000L
@@ -850,6 +857,7 @@ class WebRtcCameraClient(
             file = clipFile,
             stream = outStream,
             viaRelay = false,
+            hasAudio = withAudio,
         )
 
         synchronized(recLock) {
@@ -1085,6 +1093,7 @@ class WebRtcCameraClient(
                     activeClipStartIso = null,
                     activeClipStartEpochMs = null,
                     activeClipDurationSec = 0.0,
+                    activeClipHasAudio = false,
                     downloadProgressBytes = 0L,
                     transportMode = if (st.recState.dataChannelOpen) RecTransportMode.P2P_DC else RecTransportMode.CONNECTING,
                 )
@@ -1168,6 +1177,7 @@ class WebRtcCameraClient(
                     if (meta.durationSec > 0.0) {
                         active.durationSec = meta.durationSec
                     }
+                    active.hasAudio = meta.hasAudio
                 }
             }
             "rec_end" -> {
@@ -1242,6 +1252,7 @@ class WebRtcCameraClient(
                                 activeClipStartIso = done.startIso,
                                 activeClipStartEpochMs = done.startEpochMs,
                                 activeClipDurationSec = done.durationSec,
+                                activeClipHasAudio = done.hasAudio,
                                 activeClipSeq = seq,
                                 downloadProgressBytes = done.bytesWritten,
                             )

@@ -168,6 +168,36 @@ data class FrpbFrame(
     override fun hashCode(): Int = 31 * reqId.hashCode() + payload.contentHashCode()
 }
 
+/**
+ * Whether recorded clips are fetched with sound after one would not play on this phone.
+ *
+ * A clip with sound that fails is fetched once more without sound, since the phone may not play
+ * the camera's sound format. If that copy plays, sound was the cause, and later pieces skip sound
+ * so that each one does not fail first. A clip without sound that fails is final.
+ */
+class ClipSoundFallback {
+    var withSound: Boolean = true
+        private set
+    private var retryingWithoutSound = false
+
+    /** True when the clip that failed should be fetched again, without sound. */
+    fun shouldRetryWithoutSound(failedClipHadSound: Boolean): Boolean {
+        retryingWithoutSound = failedClipHadSound
+        return failedClipHadSound
+    }
+
+    fun clipPlaying(hadSound: Boolean) {
+        if (retryingWithoutSound && !hadSound) withSound = false
+        retryingWithoutSound = false
+    }
+
+    /** Back to sound, e.g. after going live or switching channel. */
+    fun reset() {
+        withSound = true
+        retryingWithoutSound = false
+    }
+}
+
 data class RecTimelineUiState(
     val loadingDays: Boolean = false,
     val loadingTimeline: Boolean = false,
@@ -182,6 +212,7 @@ data class RecTimelineUiState(
     val activeClipStartIso: String? = null,
     val activeClipStartEpochMs: Long? = null,
     val activeClipDurationSec: Double = 0.0,
+    val activeClipHasAudio: Boolean = false,
     val activeClipSeq: Long = 0L,
     val downloadProgressBytes: Long = 0L,
     val exportedClipPath: String? = null,
@@ -559,6 +590,13 @@ object RecProtocol {
                 "Expires ${dt.format(SHORT_DATE_FMT)}"
             }
         }
+    }
+
+    /** Shown over the player, in place of a black picture, when a fetched clip cannot be played. */
+    fun clipFailedMessage(reason: String): String {
+        val detail = reason.trim().take(80)
+        val what = if (detail.isEmpty()) "This recording could not be played" else "This recording could not be played ($detail)"
+        return "$what. Pick another moment, or go live."
     }
 
     fun formatBytes(bytes: Long): String = when {
