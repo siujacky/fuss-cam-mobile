@@ -56,31 +56,71 @@ open class AesGcmValueCipher(private val key: () -> SecretKey) : ValueCipher {
     }
 }
 
-/** The app's storage key: AES-256, created inside the Android Keystore and not exportable from it. */
-class KeystoreValueCipher(alias: String = "fusscam_storage_key_v1") : AesGcmValueCipher({ storageKey(alias) }) {
-    private companion object {
-        val lock = Any()
+/**
+ * Where the storage key comes from: found, or made only when nothing can be lost by making it.
+ *
+ * On older Android (the Fire tablets among them) the key store answers "no such key" for some of its own
+ * failures too. A key made at such a moment replaces the real one under the same name for good, and every
+ * value saved with the real one becomes unreadable. So when [mayCreate] says values are saved, a missing key
+ * is reported as a key-store failure instead: the vault stays closed, its file untouched, and the next start
+ * tries again. [onMissing] and [onFound] let the caller count starts without the key.
+ */
+class StorageKeySource(
+    private val find: () -> SecretKey?,
+    private val create: () -> SecretKey,
+    private val mayCreate: () -> Boolean,
+    private val onMissing: () -> Unit = {},
+    private val onFound: () -> Unit = {},
+) {
+    private val lock = Any()
 
-        fun storageKey(alias: String): SecretKey = synchronized(lock) {
-            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (keyStore.containsAlias(alias)) {
-                // A key that exists but cannot be handed out is a failure to report, never a reason to make a new
-                // one: a new key under the same name would make everything already stored unreadable for good.
-                return keyStore.getKey(alias, null) as? SecretKey
-                    ?: throw IllegalStateException("Storage key is present but unavailable")
-            }
-            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-            generator.init(
-                KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build()
-            )
-            generator.generateKey()
+    fun key(): SecretKey = synchronized(lock) {
+        val found = find()
+        if (found != null) {
+            onFound()
+            return found
         }
+        if (!mayCreate()) {
+            onMissing()
+            throw IllegalStateException("The storage key is missing while values are saved; it is not replaced")
+        }
+        create()
+    }
+}
 
-        const val ANDROID_KEYSTORE = "AndroidKeyStore"
+object StorageKeyPolicy {
+    /** App starts in a row without the key, with values saved, after which the key is taken as lost. */
+    const val GIVE_UP_AFTER = 3
+
+    /** A new key may be made when nothing is saved, or when the old key has been missing for long enough. */
+    fun mayCreate(savedValues: Int, startsWithoutKey: Int): Boolean =
+        savedValues == 0 || startsWithoutKey >= GIVE_UP_AFTER
+}
+
+/** The app's storage key: AES-256, created inside the Android Keystore and not exportable from it. */
+object AndroidStorageKey {
+    private const val ALIAS = "fusscam_storage_key_v1"
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+
+    /** The key, or null when the key store says it has none (which older Android also says for some failures). */
+    fun find(): SecretKey? {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (!keyStore.containsAlias(ALIAS)) return null
+        // A key that exists but cannot be handed out is a failure to report, never a reason to make a new one.
+        return keyStore.getKey(ALIAS, null) as? SecretKey
+            ?: throw IllegalStateException("Storage key is present but unavailable")
+    }
+
+    fun create(): SecretKey {
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return generator.generateKey()
     }
 }
 

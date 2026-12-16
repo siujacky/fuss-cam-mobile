@@ -3,12 +3,15 @@ package us.fusscam.app
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import us.fusscam.app.data.AesGcmValueCipher
 import us.fusscam.app.data.KeyValueFile
 import us.fusscam.app.data.SecretVault
+import us.fusscam.app.data.StorageKeyPolicy
+import us.fusscam.app.data.StorageKeySource
 import us.fusscam.app.data.ValueCipher
 import us.fusscam.app.data.openWithRetry
 import javax.crypto.KeyGenerator
@@ -145,5 +148,61 @@ class SecretVaultTests {
         assertEquals(Triple("vault", 1, 0), run(listOf(true)))
         assertEquals(Triple("vault", 2, 1), run(listOf(false, true)))
         assertEquals(Triple<String?, Int, Int>(null, 2, 1), run(listOf(false, false)))
+    }
+
+    @Test
+    fun aKeyStoreThatSaysTheKeyIsMissingWhileValuesAreSavedGetsNoNewKey() {
+        // On older Android the key store answers "no such key" for some of its own failures too. A new key made
+        // then would replace the real one for good, and every saved value would become unreadable.
+        val key = newKey()
+        val file = MemoryFile()
+        SecretVault.open(file, realCipher(key)).apply {
+            put("token", "abc")
+            put("lan_profiles_json", "[{}]")
+        }
+        val before = LinkedHashMap(file.map)
+        var created = 0
+        var missingReported = 0
+        val confused = StorageKeySource(
+            find = { null },
+            create = { created++; newKey() },
+            mayCreate = { StorageKeyPolicy.mayCreate(savedValues = file.names().size, startsWithoutKey = 0) },
+            onMissing = { missingReported++ },
+        )
+        try {
+            SecretVault.open(file, AesGcmValueCipher { confused.key() })
+            fail("the vault must not open without its key")
+        } catch (e: Exception) {
+            assertFalse("a missing key is not a damaged value", e is us.fusscam.app.data.CorruptValueException)
+        }
+        assertEquals("no key is made while values are saved", 0, created)
+        assertTrue(missingReported > 0)
+        assertEquals("the file is untouched", before, file.map)
+
+        // At the next start the key store answers properly: everything is still there.
+        val sane = StorageKeySource(find = { key }, create = { error("must not be called") }, mayCreate = { false })
+        val reopened = SecretVault.open(file, AesGcmValueCipher { sane.key() })
+        assertEquals("abc", reopened.get("token"))
+        assertEquals("[{}]", reopened.get("lan_profiles_json"))
+    }
+
+    @Test
+    fun aStorageKeyIsMadeOnlyWhenNothingCanBeLost() {
+        assertTrue("a fresh install", StorageKeyPolicy.mayCreate(savedValues = 0, startsWithoutKey = 0))
+        assertFalse(StorageKeyPolicy.mayCreate(savedValues = 2, startsWithoutKey = 0))
+        assertFalse(StorageKeyPolicy.mayCreate(savedValues = 2, startsWithoutKey = StorageKeyPolicy.GIVE_UP_AFTER - 1))
+        assertTrue("the key is taken as lost in the end", StorageKeyPolicy.mayCreate(savedValues = 2, startsWithoutKey = StorageKeyPolicy.GIVE_UP_AFTER))
+
+        var created = 0
+        var found = 0
+        val existing = newKey()
+        val source = StorageKeySource(find = { existing }, create = { created++; newKey() }, mayCreate = { true }, onFound = { found++ })
+        assertSame("a key that is found is used as it is", existing, source.key())
+        assertEquals(0, created)
+        assertEquals(1, found)
+
+        val made = newKey()
+        assertSame(made, StorageKeySource(find = { null }, create = { created++; made }, mayCreate = { true }).key())
+        assertEquals(1, created)
     }
 }

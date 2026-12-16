@@ -11,9 +11,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 class SessionStore(context: Context) : SessionState {
     private val appContext = context.applicationContext
-    private val vault: SecretVault? = openVault(appContext)
     private val uiPrefs: SharedPreferences =
         appContext.getSharedPreferences("fusscam_ui_prefs", Context.MODE_PRIVATE)
+    private val vault: SecretVault? = openVault(appContext)
 
     // RAM-only fallback for secrets when Android Keystore is unavailable — never written to plaintext disk.
     private val memorySecrets = ConcurrentHashMap<String, String>()
@@ -35,19 +35,40 @@ class SessionStore(context: Context) : SessionState {
      * returns null and the secrets live in memory for this run only: the file on disk is left exactly as
      * it is, so the next start finds everything again.
      */
-    private fun openVault(context: Context): SecretVault? = openWithRetry(
-        open = {
-            val cipher = KeystoreValueCipher()
-            // A fresh install has nothing to decrypt, so ask the key store one question it must be able to answer.
-            val probe = "probe".toByteArray(Charsets.UTF_8)
-            check(cipher.decrypt(cipher.encrypt(probe, probe), probe).contentEquals(probe))
-            SecretVault.open(
-                SharedPreferencesFile(context.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)),
-                cipher,
-            )
-        },
-        pause = { Thread.sleep(150) },
-    )
+    private fun openVault(context: Context): SecretVault? {
+        val file = SharedPreferencesFile(context.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE))
+        // Starts in a row at which the key store said the storage key was missing although values were saved.
+        val startsWithoutKey = uiPrefs.getInt(KEY_MISSING_STARTS, 0)
+        var countedThisStart = false
+        var resetThisStart = false
+        val source = StorageKeySource(
+            find = { AndroidStorageKey.find() },
+            create = { AndroidStorageKey.create() },
+            mayCreate = { StorageKeyPolicy.mayCreate(file.names().size, startsWithoutKey) },
+            onMissing = {
+                if (!countedThisStart) {
+                    countedThisStart = true
+                    uiPrefs.edit().putInt(KEY_MISSING_STARTS, startsWithoutKey + 1).apply()
+                }
+            },
+            onFound = {
+                if (!resetThisStart && startsWithoutKey != 0) {
+                    resetThisStart = true
+                    uiPrefs.edit().remove(KEY_MISSING_STARTS).apply()
+                }
+            },
+        )
+        return openWithRetry(
+            open = {
+                val cipher = AesGcmValueCipher { source.key() }
+                // A fresh install has nothing to decrypt, so ask the key store one question it must be able to answer.
+                val probe = "probe".toByteArray(Charsets.UTF_8)
+                check(cipher.decrypt(cipher.encrypt(probe, probe), probe).contentEquals(probe))
+                SecretVault.open(file, cipher)
+            },
+            pause = { Thread.sleep(150) },
+        )
+    }
 
     private fun getSecret(key: String): String = vault?.get(key) ?: memorySecrets[key].orEmpty()
 
@@ -201,6 +222,7 @@ class SessionStore(context: Context) : SessionState {
     companion object {
         const val DEFAULT_SERVER = "https://fuss-cam.us"
         private const val VAULT_PREFS = "fusscam_vault"
+        private const val KEY_MISSING_STARTS = "storage_key_missing_starts"
         private const val LEGACY_SECURE_PREFS = "fusscam_secure_prefs"
         private const val LEGACY_MASTER_KEY_ALIAS = "_androidx_security_master_key_"
         private const val LEGACY_FALLBACK_PREFS = "fusscam_prefs_fallback"
