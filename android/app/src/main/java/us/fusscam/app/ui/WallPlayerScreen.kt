@@ -81,6 +81,7 @@ import org.webrtc.SurfaceViewRenderer
 import us.fusscam.app.data.AspectMode
 import us.fusscam.app.data.FussCamApi
 import us.fusscam.app.data.RecProtocol
+import us.fusscam.app.data.RecordingSpan
 import us.fusscam.app.data.WallLayout
 import us.fusscam.app.data.WallSource
 import us.fusscam.app.player.RtspTilePlayer
@@ -560,32 +561,34 @@ private fun CloudWebRtcTile(
         if (base != null) base + clipPlayOffsetMs else null
     }
 
-    fun startRecordingAt(targetEpochMs: Long, durationSec: Double = RecProtocol.DEFAULT_PLAY_DURATION_SEC) {
-        lastRequestedEpochMs = targetEpochMs
+    fun allowedSpans(): List<RecordingSpan> = RecProtocol.filterSpansForWindow(recState.spans, source.camera.recWindow)
+
+    // Never ask the NVR for a moment before a recording really starts; it answers "no footage".
+    // When the spans don't cover the moment, ask for it as it is and let the NVR say.
+    fun safeStartFor(targetEpochMs: Long): Long = RecProtocol.safeStartMs(targetEpochMs, allowedSpans()) ?: targetEpochMs
+
+    fun requestPiece(startMs: Long, durationSec: Double) {
+        lastRequestedEpochMs = startMs
         clipPlayOffsetMs = 0L
         clipPaused = false
         client.playRecording(
-            startIso = RecProtocol.formatIso8601Utc(targetEpochMs),
+            startIso = RecProtocol.formatIso8601Utc(startMs),
             durationSec = durationSec,
             withAudio = true,
             download = false,
         )
     }
 
+    fun startRecordingAt(targetEpochMs: Long, durationSec: Double = RecProtocol.DEFAULT_PLAY_DURATION_SEC) {
+        requestPiece(safeStartFor(targetEpochMs), durationSec)
+    }
+
     fun advanceToNextSegment() {
         val currentStart = recState.activeClipStartEpochMs ?: lastRequestedEpochMs ?: return
         val durSec = if (recState.activeClipDurationSec > 0.0) recState.activeClipDurationSec else RecProtocol.DEFAULT_PLAY_DURATION_SEC
-        val nextStartMs = currentStart + (durSec * 1000.0).toLong()
-        val allowedSpans = RecProtocol.filterSpansForWindow(recState.spans, source.camera.recWindow)
-        val coveringOrNext = allowedSpans.firstOrNull { nextStartMs >= it.startEpochMs && nextStartMs < it.endEpochMs }
-            ?: allowedSpans.firstOrNull { it.startEpochMs >= nextStartMs }
-        if (coveringOrNext != null) {
-            val targetMs = if (nextStartMs >= coveringOrNext.startEpochMs && nextStartMs < coveringOrNext.endEpochMs) {
-                nextStartMs
-            } else {
-                coveringOrNext.startEpochMs
-            }
-            startRecordingAt(targetMs, durationSec = RecProtocol.AUTO_ADVANCE_DURATION_SEC)
+        val nextStartMs = RecProtocol.nextPieceStartMs(currentStart, durSec, allowedSpans())
+        if (nextStartMs != null) {
+            requestPiece(nextStartMs, RecProtocol.AUTO_ADVANCE_DURATION_SEC)
         } else {
             clipPaused = true
         }
@@ -945,7 +948,7 @@ private fun CloudWebRtcTile(
                         onSpeedChange = { playbackSpeed = it },
                         onExportClip = { startMs ->
                             client.playRecording(
-                                startIso = RecProtocol.formatIso8601Utc(startMs),
+                                startIso = RecProtocol.formatIso8601Utc(safeStartFor(startMs)),
                                 durationSec = RecProtocol.EXPORT_CLIP_DURATION_SEC,
                                 withAudio = true,
                                 download = true,

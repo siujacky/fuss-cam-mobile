@@ -200,6 +200,9 @@ object RecProtocol {
     const val AUTO_ADVANCE_DURATION_SEC = 30.0
     const val EXPORT_CLIP_DURATION_SEC = 30.0
 
+    /** Footage can begin up to this long after a span's listed start (see [safeStartMs]). */
+    const val SAFE_START_MARGIN_MS = 1_000L
+
     private val DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private val SHORT_DATE_FMT = DateTimeFormatter.ofPattern("MMM d", Locale.US)
 
@@ -304,6 +307,36 @@ object RecProtocol {
         if (window == RecWindow.NONE) return null
         val earliest = earliestAllowedEpochMs(window, nowMs) ?: return epochMs
         return epochMs.coerceAtLeast(earliest)
+    }
+
+    /**
+     * The moment to ask the NVR for when playback should begin at [requestedMs].
+     *
+     * The NVR lists span starts cut down to whole seconds, so footage listed at 10:00:00 may only
+     * begin at 10:00:00.27, and asking for an earlier moment gets "no footage". So this is the later
+     * of the requested second and one second after the start of the span that holds it; a moment in
+     * a gap moves to one second into the next span. Spans too short for that are skipped.
+     * Returns null when nothing is recorded at or after [requestedMs].
+     */
+    fun safeStartMs(requestedMs: Long, spans: List<RecordingSpan>): Long? {
+        val requestedSecondMs = Math.floorDiv(requestedMs, 1000L) * 1000L
+        for (span in spans.sortedBy { it.startEpochMs }) {
+            val earliestSafeMs = span.startEpochMs + SAFE_START_MARGIN_MS
+            if (earliestSafeMs >= span.endEpochMs || requestedMs >= span.endEpochMs) continue
+            return maxOf(requestedSecondMs, earliestSafeMs)
+        }
+        return null
+    }
+
+    /**
+     * Where the piece after one that started at [pieceStartMs] and lasted [pieceDurationSec] should
+     * start: straight after it while the recording goes on, else one second into the next span.
+     * Always at least a second later than [pieceStartMs], so playback never asks for the same piece
+     * again. Returns null when nothing is recorded after it.
+     */
+    fun nextPieceStartMs(pieceStartMs: Long, pieceDurationSec: Double, spans: List<RecordingSpan>): Long? {
+        val stepMs = (pieceDurationSec * 1000.0).toLong().coerceAtLeast(1000L)
+        return safeStartMs(pieceStartMs + stepMs, spans)
     }
 
     fun findSpanAtOrAfter(spans: List<RecordingSpan>, targetMs: Long): RecordingSpan? {
