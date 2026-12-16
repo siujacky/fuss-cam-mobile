@@ -195,11 +195,16 @@ private fun FussCamRootApp(
                 } else emptyList()
                 Triple(me, cams, watch)
             }.onSuccess { (me, cams, watch) ->
+                // Signed out while this was on its way: there is no session left to show a profile for, and
+                // showing one would bring the signed-in screens back with nothing behind them.
+                if (!api.hasSession.value) return@onSuccess
                 profile = me
                 cameras = cams
                 watchers = watch
                 cloudLoadError = null
             }.onFailure { err ->
+                // Likewise: after a sign-out, a refused call is the sign-out itself, not an expired session.
+                if (!api.hasSession.value) return@onFailure
                 if (err is ApiException && err.statusCode == 401) {
                     handleUnauthorized()
                 } else if (profile == null) {
